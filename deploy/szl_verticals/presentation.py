@@ -164,7 +164,7 @@ NATIVE_TOKENS_CSS = r"""/* KANCHAY tokens v1.3.0 (derived): only the custom prop
   --safe-area-right:env(safe-area-inset-right,0px);
   --safe-area-bottom:env(safe-area-inset-bottom,0px);
   --safe-area-left:env(safe-area-inset-left,0px);
-  --target-size-min:24px; --target-size-coarse:44px;
+  --target-size-min:44px; --target-size-coarse:44px;
   --control-dock-max-inline-size:24rem;
 }
 """
