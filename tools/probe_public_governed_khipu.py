@@ -114,6 +114,18 @@ def observe(client, report):
     report["state"] = "VERIFIED_LIVE_PROTOCOL_ONLY"
 
 
+def reports_provider_rate_limit(exc: httpx.HTTPStatusError) -> bool:
+    """Recognize the public wrapper's exact mapping without retaining provider text."""
+    if (exc.request.method != "POST"
+            or exc.request.url.path != "/api/verticals/lyte/intelligence/invoke"
+            or exc.response.status_code != 502 or len(exc.response.content) > 1024):
+        return False
+    try:
+        return exc.response.json() == {"detail": "model provider returned HTTP 429"}
+    except (ValueError, RecursionError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="https://szlholdings-vertical-services.hf.space")
@@ -136,6 +148,8 @@ def main():
         if isinstance(exc, httpx.HTTPStatusError):
             report["http_status"] = exc.response.status_code
             report["path"] = exc.request.url.path
+            if reports_provider_rate_limit(exc):
+                report["provider_http_status"] = 429
         elif isinstance(exc, RuntimeError):
             report["error"] = str(exc)
     output = Path(args.output)
