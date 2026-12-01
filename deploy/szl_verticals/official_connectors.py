@@ -95,8 +95,11 @@ def fetch_connector(
                     key: cached[key]
                     for key in (
                         "receipt_id",
+                        "vertical",
                         "connector_id",
+                        "query_hash",
                         "observed_at",
+                        "expires_at",
                         "source_url",
                         "http_status",
                         "payload_sha256",

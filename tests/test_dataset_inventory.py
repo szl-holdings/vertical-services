@@ -121,7 +121,11 @@ def test_fixed_public_inventory_is_receipted_cached_and_keeps_unknowns(context):
     assert result["signal"]["training_admission"] == "NOT_ADMITTED"
     cached = client.post(FETCH_URL, json={}).json()
     assert cached["cache"]["hit"] is True
-    assert cached["receipt"]["receipt_id"] == receipt["receipt_id"]
+    # A cache hit reports the observation's original source, query and expiry.
+    for field in ("receipt_id", "vertical", "connector_id", "query_hash", "source_url",
+                  "http_status", "payload_sha256", "observed_at", "expires_at", "truth_label", "state"):
+        assert cached["receipt"][field] == receipt[field]
+    assert "session_scope" not in cached["receipt"]
     assert len(state["requests"]) == 1
     reopened = ObservationStore()
     assert reopened.recent(vertical="lyte", session_scope=session_scope(TOKEN))[0]["summary"] == observed
