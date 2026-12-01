@@ -81,6 +81,15 @@ def test_top_level_pins_and_shared_packages_agree_across_locks():
             assert locked[name] == version, (path.name, name)
 
 
+def test_live_probe_lock_closes_anyio_typing_extensions_dependency():
+    # AnyIO 4.16 requires typing-extensions on the Python 3.12 probe runner.
+    runtime = _pins(ROOT / "requirements.txt")
+    probe = ROOT / "requirements" / "ci" / "probe.txt"
+    locked = _pins(probe)
+    assert locked["anyio"] == runtime["anyio"]
+    assert locked.get("typing-extensions") == runtime["typing-extensions"]
+
+
 def test_browser_runner_installs_only_from_its_lockfile():
     workflow = (ROOT / ".github" / "workflows" / "responsive-ui.yml").read_text(encoding="utf-8")
     assert not re.search(r"npm\s+(install|i)\b", workflow)
