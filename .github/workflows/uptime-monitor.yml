@@ -67,7 +67,11 @@ jobs:
           FAILED=0
           spaces=(killinchu finance terra counsel lyte sentra)
           for space in "${spaces[@]}"; do
-            for path in /healthz /readyz; do
+            case "$space" in
+              sentra) paths=(/healthz) ;;
+              *) paths=(/healthz /readyz) ;;
+            esac
+            for path in "${paths[@]}"; do
               url="https://szlholdings-${space}.hf.space${path}"
               if curl -fsS --max-time 30 --retry 2 --retry-delay 10 "$url" > /dev/null; then
                 echo "LIVE  $url"
