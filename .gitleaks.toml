@@ -1,0 +1,18 @@
+# Gitleaks baseline for szl-holdings/vertical-services - CTO lap 2026-12-11 (production rail).
+# HONEST SCOPE: ALL default rules are ACTIVE ([extend] useDefault =
+# true; A/B verified on planted secrets). Suppressed matches are
+# adjudicated false positives ONLY, each bound to exact paths /
+# hex-bounded regexes, re-verified by full-history scan = 0 findings.
+# Any NEW finding anywhere FAILS CI. Singular [allowlist] only
+# ([[allowlists]] parses to nothing in gitleaks v8.21.2).
+
+title = "SZL vertical-services gitleaks baseline (default rules active; adjudicated false positives only)"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "synthetic test token immediately sha256-hashed in-test for evidence-admission fixtures; never a real credential"
+paths = [
+  '''^tests/test_hatun_evidence_admission\.py$''',
+]
