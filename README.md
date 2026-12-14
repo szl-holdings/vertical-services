@@ -34,6 +34,10 @@ Inspect the shared operational services and source-bound evidence used by the do
 
 [Explore in Command Lab](https://huggingface.co/spaces/SZLHOLDINGS/szl-command-lab) · [Build](https://github.com/szl-holdings/vertical-services) · [Evidence](https://github.com/szl-holdings/vertical-services/blob/88f465c10034f1e5c3bbd806fb36297bdf1e2861/README.md)
 
+## Scope and data boundary
+
+The repository is a source-bound FastAPI operational fabric for six canonical SZL verticals. Its clinical status is UNKNOWN: the excerpt does not establish that it is non-clinical, and it states no boundary for patient data, PHI, or synthetic-only use.
+
 ## Before you use it
 
 - The default persistence mode is EPHEMERAL\_FILE; process readiness does not establish durable storage.
@@ -44,6 +48,13 @@ Inspect the shared operational services and source-bound evidence used by the do
 
 Python 3.12 or newer (CI uses 3.12.14; the Space image uses 3.14). Runtime and
 test dependencies install from hash-locked files:
+
+## What this is NOT
+
+- It is not durable storage by default: persistence defaults to `EPHEMERAL_FILE`, and process readiness does not establish durable storage.
+- It is not a guarantee of availability: missing sources, unbound models, and incompatible revisions remain unavailable.
+- It is not decision certification: advisory scores and unsigned replies do not certify a decision; the exact route's readiness and evidence require inspection.
+- It is not ready while a source revision is unbound or a signing key is absent: `/readyz` fails closed with HTTP 503, and `/healthz` reports `source-unavailable` while the revision is unbound.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
