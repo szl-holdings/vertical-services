@@ -2,7 +2,7 @@
   "schema": "szl.model-inference-lab.governed-health/v2",
   "status": "READY",
   "legacy_model_runtime": "READY",
-  "source_revision": "d495af0d85b3d47c9d5c3c0649d028309e3c945d",
+  "source_revision": "e0c9dce9e764aade392c348dd33c0186d174a2f9",
   "controller_revision": "9f227f6a10dac178b29130c742c98451b6ed8391",
   "dependency_status": {
     "ready": true,

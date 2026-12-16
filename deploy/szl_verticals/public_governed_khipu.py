@@ -23,8 +23,8 @@ ORIGIN = "https://szlholdings-szl-model-inference-lab.hf.space"
 ENDPOINT = ORIGIN + "/api/v3/governed-infer"
 CONTRACT_URL = ORIGIN + "/.well-known/szl-governed-inference-contract.json"
 HEALTH_URL = ORIGIN + "/api/v2/governed-health"
-SOURCE_REVISION = "d495af0d85b3d47c9d5c3c0649d028309e3c945d"
-SPACE_REVISION = "968250f9c221454e810fb2fc0ed3647b8770b899"
+SOURCE_REVISION = "e0c9dce9e764aade392c348dd33c0186d174a2f9"
+SPACE_REVISION = "c0f33a499b1331b078ca82d95de76f169e8eebe8"
 CONTROLLER_REVISION = "9f227f6a10dac178b29130c742c98451b6ed8391"
 SECOND_BRAIN_REVISION = "1d3960c69235f117b7ec2b5ea97472f81fb588f5"
 NEMO_REVISION = "810231a531188bb569e3faa17396386eb0a5e260"
@@ -51,7 +51,7 @@ SPEC = {
     "runtime": "PUBLIC_PINNED_GOVERNED_GGUF", "license": "apache-2.0",
     "role": "fixed public governance proposal; unsigned consistency checks, human review",
     "protocol": PROTOCOL, "serving_contract": CONTRACT_URL,
-    "canonical_source": "szl-holdings/szl-forge/spaces/szl-model-inference-lab",
+    "canonical_source": "szl-holdings/szl-model-inference-lab",
     "source_revision": SOURCE_REVISION, "reference_space_revision": SPACE_REVISION,
     "max_new_tokens": 32, "max_message_chars": 1200, "max_retrieval_handles": 3,
     "authentication": "PUBLIC_NO_CREDENTIALS", "service_level": "BEST_EFFORT_NO_SLA",
