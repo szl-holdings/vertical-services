@@ -25,7 +25,7 @@ FORMULAS: dict[str, dict[str, Any]] = {
     },
     "sentra.gate_conjunction": {
         "name": "Deny-by-default gate conjunction",
-        "equation": "ALLOW ⇔ ∧ gate_i; otherwise DENY",
+        "equation": "ALLOW_READ_REVIEW ⇔ ∧ gate_i; otherwise DENY; no action authorization",
         "implementation": "szl_verticals.sentra.sentra_evaluate",
         "status": "TESTED_IMPLEMENTATION",
     },
@@ -43,13 +43,13 @@ FORMULAS: dict[str, dict[str, Any]] = {
     },
     "lyte.z_shift": {
         "name": "Normalized mean shift",
-        "equation": "z = (μ_recent - μ_baseline) / max(σ_baseline, ε)",
+        "equation": "z = (μ_recent - μ_baseline) / σ_baseline when σ_baseline > 0; otherwise z = UNKNOWN",
         "implementation": "szl_verticals.lyte.lyte_drift",
         "status": "TESTED_IMPLEMENTATION",
     },
     "lyte.drift_gate": {
         "name": "Lyte drift gate",
-        "equation": "drift = |z| > 2",
+        "equation": "drift = |z| > 2 when z is numeric; otherwise drift = UNKNOWN / NOT_RUN",
         "implementation": "szl_verticals.lyte.lyte_drift",
         "status": "ADVISORY_THRESHOLD",
     },

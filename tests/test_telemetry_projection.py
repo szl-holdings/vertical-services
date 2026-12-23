@@ -77,6 +77,7 @@ def test_ingest_is_receipted_and_readable_from_both_projections():
     item = response.json()
     duplicate = client.post("/lyte/v1/telemetry", json=event_payload()).json()
     assert duplicate["receipt_id"] == item["receipt_id"]
+    assert client.get("/lyte/v1/telemetry").json()["count"] == 1
     health = client.get("/lyte/healthz").json()
     assert health["telemetry_events"] >= 1
     assert health["active_sessions"] >= 1
@@ -129,6 +130,10 @@ def test_ingest_is_receipted_and_readable_from_both_projections():
     assert "trace_id" in contract["fields"]
     assert contract["receipt_backed"] is True
     assert contract["raw_payload_retained"] is False
+    assert contract["reset_aware_counters"] == "NOT_IMPLEMENTED"
+    assert contract["compatible_histogram_pooling"] == "NOT_IMPLEMENTED"
+    assert contract["coverage_denominator"] == "NOT_PROVEN"
+    assert contract["error_burn_contract"] == "NOT_RUN"
 
 
 def test_search_is_bounded_and_session_scoped():
@@ -155,6 +160,9 @@ def test_unavailable_source_is_explicit_and_non_lyte_is_not_claimed():
     )
     assert response.status_code == 200
     assert response.json()["truth_label"] == "UNAVAILABLE"
+    projection = client.get("/lyte/v1/telemetry").json()
+    assert projection["truth_label"] == "UNAVAILABLE"
+    assert projection["contains_unavailable"] is True
 
     blocked = client.post(
         "/lyte/v1/telemetry",

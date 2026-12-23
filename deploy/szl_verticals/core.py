@@ -6,8 +6,9 @@ import os
 import re
 import threading
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -132,6 +133,74 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+@dataclass(frozen=True)
+class Principal:
+    """Identity established by the server-side authentication integration.
+
+    This is intentionally not populated from a request header or JSON body.
+    The application owner must install an authentication provider which verifies
+    the credential before returning this object.  A missing provider is an
+    unauthenticated request, not an invitation to trust caller assertions.
+    """
+
+    subject: str
+    tenant: str
+    tier: Literal["operator", "admin", "service"]
+    policy_revision: str
+    authentication_revision: str
+    # Server-issued resource boundaries.  Empty means no resource is authorized.
+    resource_prefixes: tuple[str, ...] = ()
+    # Hash of the X-SZL-Session token bound by the authentication provider.
+    session_scope_sha256: str | None = None
+
+
+def principal_scope(request: Request) -> Principal | None:
+    """Resolve a verified principal without accepting caller-supplied identity.
+
+    Deployments can set ``app.state.szl_principal_provider`` to a synchronous
+    authentication adapter.  The adapter receives the request only after its
+    own credential verification and returns :class:`Principal` or ``None``.
+    No adapter is configured by default, so Sentra remains deny-by-default.
+    """
+
+    provider = getattr(request.app.state, "szl_principal_provider", None)
+    if provider is None:
+        return None
+    if not callable(provider):
+        raise HTTPException(503, "principal provider is not callable")
+    principal = provider(request)
+    if principal is None:
+        return None
+    if not isinstance(principal, Principal):
+        raise HTTPException(503, "principal provider returned an invalid identity")
+    if (
+        not isinstance(principal.subject, str)
+        or not principal.subject.strip()
+        or not isinstance(principal.tenant, str)
+        or not principal.tenant.strip()
+        or principal.tier not in {"operator", "admin", "service"}
+        or not isinstance(principal.policy_revision, str)
+        or not principal.policy_revision.strip()
+        or not isinstance(principal.authentication_revision, str)
+        or not principal.authentication_revision.strip()
+        or not isinstance(principal.resource_prefixes, tuple)
+        or len(principal.resource_prefixes) > 32
+        or any(
+            not isinstance(prefix, str) or not prefix.strip()
+            for prefix in principal.resource_prefixes
+        )
+        or (
+            principal.session_scope_sha256 is not None
+            and re.fullmatch(r"[0-9a-f]{64}", principal.session_scope_sha256) is None
+        )
+    ):
+        raise HTTPException(503, "principal provider returned an incomplete identity")
+    return principal
+
+
+PrincipalScope = Annotated[Principal | None, Depends(principal_scope)]
+
+
 class RedactedValidationRoute(APIRoute):
     """Keep rejected metadata, including invalid Unicode, out of API errors."""
 
@@ -153,7 +222,11 @@ SESSION_TOKEN = re.compile(r"^[A-Za-z0-9._~-]{32,128}$")
 def session_scope(
     x_szl_session: str = Header(..., alias="X-SZL-Session"),
 ) -> str:
-    """Map a caller-held high-entropy token to a non-reversible state scope."""
+    """Map a caller-held token to a state scope; this is not authentication.
+
+    The token isolates process/local state only.  Authorization must use the
+    separate server-verified :class:`Principal` dependency.
+    """
     token = x_szl_session.strip()
     if SESSION_TOKEN.fullmatch(token) is None:
         raise HTTPException(
@@ -165,3 +238,16 @@ def session_scope(
 
 
 SessionScope = Annotated[str, Depends(session_scope)]
+
+
+def optional_session_scope(
+    x_szl_session: str | None = Header(None, alias="X-SZL-Session"),
+) -> str | None:
+    """Return a scoped identity when supplied, never a global tenant scope."""
+
+    if x_szl_session is None:
+        return None
+    return session_scope(x_szl_session)
+
+
+OptionalSessionScope = Annotated[str | None, Depends(optional_session_scope)]

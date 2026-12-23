@@ -57,8 +57,19 @@ class VerticalServicesContractTests(unittest.TestCase):
         self.assertEqual(build.status_code, 200)
         self.assertFalse(build.json()["receipt_minted"])
         readiness = self.client.get("/readyz")
-        self.assertEqual(readiness.status_code, 200)
-        self.assertTrue(readiness.json()["ready"])
+        # No durable persistent claim or session-scoped observations exist in
+        # this fixture, so readiness must not be a false green.
+        self.assertEqual(readiness.status_code, 503)
+        self.assertFalse(readiness.json()["ready"])
+        self.assertEqual(
+            readiness.json()["readiness_scope"], "HASHED_CALLER_SESSION"
+        )
+        self.assertTrue(
+            all(
+                item["live_data"]["scope"] == "HASHED_CALLER_SESSION"
+                for item in readiness.json()["verticals"].values()
+            )
+        )
 
     def test_runtime_source_identity_routes_have_safe_parity(self):
         from szl_verticals.core import (
@@ -207,20 +218,12 @@ class VerticalServicesContractTests(unittest.TestCase):
     def test_sentra_denies_untrusted_and_signs_canonical_receipt(self):
         response = self.client.post(
             "/sentra/v1/evaluate",
-            json={
-                "actor": "agent-7",
-                "action": "delete",
-                "resource": "prod:ledger",
-                "risk_score": 0.2,
-                "authenticated": True,
-                "tier": "operator",
-                "evidence": ["receipt:test"],
-            },
+            json={"action": "delete", "resource": "prod:ledger"},
         )
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["decision"], "DENY")
-        self.assertIn("g8_not_destructive_unattended", body["failed_gates"])
+        self.assertIn("g8_read_only_unattended", body["failed_gates"])
         signature = body.pop("signature")
         body.pop("receipt_id")
         body.pop("signature_alg")

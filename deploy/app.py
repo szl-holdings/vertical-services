@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from szl_verticals.core import (
     ENGINES,
+    OptionalSessionScope,
     RUNTIME_SOURCE_IDENTITY_FIELDS,
     SOURCE_REPOSITORY,
     VERSION,
@@ -250,26 +251,44 @@ def root_health() -> dict:
 
 
 @app.get("/readyz")
-def readiness() -> JSONResponse:
-    verticals = {engine: vertical_readiness(engine) for engine in ENGINES}
+def readiness(session: OptionalSessionScope) -> JSONResponse:
+    verticals = {
+        engine: vertical_readiness(engine, session_scope=session)
+        for engine in ENGINES
+    }
     build = _build_info()
     ready = all(item["ready"] for item in verticals.values()) and _source_ready(build)
     payload = {
         "ready": ready,
         "service": "szl-vertical-services",
         "version": VERSION,
+        "readiness_scope": "HASHED_CALLER_SESSION" if session else "NOT_SCOPED_NO_GLOBAL_COUNTS",
+        "configuration_ready": all(
+            item["configuration_ready"] for item in verticals.values()
+        ),
         "verticals": {
             engine: {
                 "ready": item["ready"],
                 "status": item["status"],
+                "configuration_ready": item["configuration_ready"],
+                "production_ready": item["production_ready"],
+                "readiness_mode": item["readiness_mode"],
                 "requirements": item["requirements"],
                 "live_data": item["live_data"],
+                "durability_verification": item["durability_verification"],
             }
             for engine, item in verticals.items()
         },
         "build": build["build"],
         **{field: build[field] for field in RUNTIME_SOURCE_IDENTITY_FIELDS},
         "store": STORE.status(),
+        "durability_verification": (
+            "RESTART_RESTORE_VERIFIED_BY_SERVER"
+            if all(item["requirements"]["durability_proof_recorded"] for item in verticals.values())
+            else "PROOF_RECORDED_UNVERIFIED"
+            if any(item["durability_proof_sha256"] for item in verticals.values())
+            else "RESTART_RESTORE_NOT_RUN"
+        ),
         "intelligence_plan_ready": True,
         "inference_requires_operator_model_binding": True,
         "truth_label": _health_truth_label(ready),

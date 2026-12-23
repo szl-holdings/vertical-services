@@ -119,6 +119,17 @@ def telemetry_contract_for(vertical: str) -> dict[str, Any]:
         "enabled": enabled,
         "supported_verticals": ["lyte"],
         "state": "SESSION_ISOLATED_PROCESS_MEMORY" if enabled else "NOT_ATTEMPTED",
+        "durability": "SESSION_ISOLATED_PROCESS_MEMORY" if enabled else "UNAVAILABLE",
+        "idempotency": "RECEIPT_ID_DEDUPLICATION_WITHIN_RETAINED_WINDOW" if enabled else "NOT_ATTEMPTED",
+        "idempotency_scope": "BOUNDED_PROCESS_MEMORY" if enabled else "NOT_ATTEMPTED",
+        "reset_aware_counters": "NOT_IMPLEMENTED" if enabled else "NOT_ATTEMPTED",
+        "compatible_histogram_pooling": "NOT_IMPLEMENTED" if enabled else "NOT_ATTEMPTED",
+        "coverage_denominator": "NOT_PROVEN" if enabled else "NOT_ATTEMPTED",
+        "error_burn_contract": "NOT_RUN" if enabled else "NOT_ATTEMPTED",
+        "negative_controls": (
+            "RECEIPT_TAMPER_SESSION_ISOLATION_AND_ZERO_VARIANCE_TESTED"
+            if enabled else "NOT_ATTEMPTED"
+        ),
         "receipt_backed": enabled,
         "source_provenance": "CALLER_REPORTED_NOT_AUTHENTICATED" if enabled else "UNAVAILABLE",
         "observation_truth_label": "REPORTED" if enabled else "UNAVAILABLE",
