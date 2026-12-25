@@ -5,8 +5,6 @@ import json
 from pathlib import Path
 
 import pytest
-from huggingface_hub.errors import HfHubHTTPError
-
 import tools.resolve_hf_writer as subject
 from tools.resolve_hf_writer import main, resolve_writer
 
@@ -19,17 +17,17 @@ class FakeApi:
 
     def whoami(self):
         if self.token not in self.authorized:
-            raise HfHubHTTPError("expired credential")
+            raise RuntimeError("expired credential")
         return {"name": "publisher", "type": "user"}
 
     def auth_check(self, **kwargs):
         if self.token not in self.authorized:
-            raise HfHubHTTPError("write access denied")
+            raise RuntimeError("write access denied")
         assert kwargs["write"] is True
 
     def get_space_secrets(self, repository):
         if self.token not in self.authorized:
-            raise HfHubHTTPError("secret metadata denied")
+            raise RuntimeError("secret metadata denied")
         return {}
 
 
