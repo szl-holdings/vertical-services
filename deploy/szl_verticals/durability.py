@@ -48,30 +48,38 @@ def _sqlite_snapshot_ok(path: Path, digest: str, *, marker: str, session_scope: 
 
 
 class SignedRestartRestoreVerifier:
-    """Verify a signed, exact-source restart receipt against the current ledger.
+    """Verify an exact-source restart receipt against the current ledger.
 
-    The store is bound at construction; proof bytes are read on each check so
-    provider configuration changes do not require an unobserved restart race.
-
-    The receipt binds a private pre-restart snapshot, a caller-scoped marker,
-    and an independently recovered post-restart snapshot. The live database
-    must retain the marker and pass SQLite integrity. Its digest is deliberately
-    not pinned: normal writes after the proof must not make readiness flap.
+    The receipt and its unique snapshot pointer are read from durable storage,
+    not from a late environment-variable update. A digest is recorded only
+    after every check succeeds; a failed receipt cannot block a later repair.
     """
 
     def __init__(self, store: Any) -> None:
         self.store = store
 
+    def receipt_fingerprint(self) -> str | None:
+        """Return a cache key without exposing proof contents or credentials."""
+        try:
+            path = Path(os.environ.get("SZL_DURABILITY_PROOF_PATH", ""))
+            content = path.read_bytes()
+            if len(content) > MAX_PROOF_BYTES:
+                return None
+            return hashlib.sha256(content).hexdigest()
+        except OSError:
+            return None
+
     def refresh(self, *, store_path: str, source_revision: str) -> bool:
-        """Load a valid signed digest on demand; invalid input stays unverified."""
-        return self.verify(store_path=store_path, proof_sha256=None, source_revision=source_revision)
+        return self._verify(store_path=store_path, expected_digest=None, source_revision=source_revision)
 
     def verify(self, *, store_path: str, proof_sha256: str | None, source_revision: str) -> bool:
+        return self._verify(store_path=store_path, expected_digest=proof_sha256, source_revision=source_revision)
+
+    def _verify(self, *, store_path: str, expected_digest: str | None, source_revision: str) -> bool:
         if os.environ.get("SZL_STATE_DURABILITY") != "persistent":
             return False
         proof_path = Path(os.environ.get("SZL_DURABILITY_PROOF_PATH", ""))
         snapshot_path = Path(os.environ.get("SZL_DURABILITY_SNAPSHOT_PATH", ""))
-        expected_proof = os.environ.get("SZL_DURABILITY_PROOF_SHA256", "")
         key = os.environ.get("SZL_DURABILITY_PROOF_SIGNING_KEY", "").encode("utf-8")
         if (
             not proof_path.is_file() or not snapshot_path.is_file()
@@ -93,14 +101,11 @@ class SignedRestartRestoreVerifier:
             if not isinstance(signature, str) or SHA256.fullmatch(signature) is None:
                 return False
             actual_digest = proof_digest(proof)
+            if expected_digest is not None and not hmac.compare_digest(actual_digest, expected_digest):
+                return False
             expected_signature = hmac.new(key, canonical_proof(proof), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(expected_signature, signature):
                 return False
-            if expected_proof and not hmac.compare_digest(actual_digest, expected_proof):
-                return False
-            if proof_sha256 is not None and actual_digest != proof_sha256:
-                return False
-            self.store.record_durability_proof(actual_digest)
             bucket = proof.get("bucket")
             mount = proof.get("provider_volume_mount_path")
             remote_snapshot = proof.get("snapshot_bucket_path")
@@ -111,7 +116,7 @@ class SignedRestartRestoreVerifier:
                 or mount != os.environ.get("SZL_DURABILITY_MOUNT_PATH", "")
                 or Path(store_path).parent != Path(mount)
                 or not isinstance(remote_snapshot, str)
-                or remote_snapshot != os.environ.get("SZL_DURABILITY_SNAPSHOT_BUCKET_PATH", "")
+                or remote_snapshot != f"restart-proofs/{source_revision}-{proof.get('marker')}.sqlite3"
             ):
                 return False
             expected = {
@@ -120,7 +125,7 @@ class SignedRestartRestoreVerifier:
                 "bucket": bucket,
                 "store_path": store_path,
                 "source_revision": source_revision,
-                "provider_volume_mount_path": str(Path(store_path).parent),
+                "provider_volume_mount_path": mount,
                 "provider_volume_read_only": False,
                 "provider_restart_completed": True,
                 "marker_recovered_through_scoped_api": True,
@@ -135,11 +140,6 @@ class SignedRestartRestoreVerifier:
                 or not isinstance(session_scope, str) or SHA256.fullmatch(session_scope) is None
             ):
                 return False
-            if (
-                remote_snapshot == "vertical-services.sqlite3"
-                or not remote_snapshot.startswith("restart-proofs/")
-            ):
-                return False
             snapshot_digest = proof.get("snapshot_sha256")
             if (
                 not isinstance(snapshot_digest, str)
@@ -148,15 +148,17 @@ class SignedRestartRestoreVerifier:
                 )
             ):
                 return False
-            database = Path(store_path)
-            with closing(sqlite3.connect(f"file:{quote(str(database))}?mode=ro", uri=True)) as connection:
+            with closing(sqlite3.connect(f"file:{quote(store_path)}?mode=ro", uri=True)) as connection:
                 integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
                 row = connection.execute(
                     "SELECT content_sha256 FROM research_briefs "
                     "WHERE vertical='terra' AND session_scope=? AND content_sha256=?",
                     (session_scope, marker),
                 ).fetchone()
-            return integrity == "ok" and row is not None
+            if integrity != "ok" or row is None:
+                return False
+            self.store.record_durability_proof(actual_digest)
+            return True
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             return False
 

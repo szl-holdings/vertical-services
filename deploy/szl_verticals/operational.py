@@ -64,19 +64,28 @@ def vertical_readiness(
     )
     verify_durability = getattr(STORE, "verify_durability", None)
     refresh_durability = getattr(STORE, "refresh_durability_proof", None)
+    assess_durability = getattr(STORE, "durability_assessment", None)
     try:
-        if not proof_valid and callable(refresh_durability):
-            refresh_durability()
+        if callable(assess_durability):
+            durability_verified = assess_durability() is True
             durability_proof = getattr(STORE, "durability_proof_sha256", None)
             proof_valid = (
                 isinstance(durability_proof, str)
                 and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
             )
-        durability_verified = bool(
-            proof_valid
-            and verify_durability is not None
-            and verify_durability() is True
-        )
+        else:
+            if not proof_valid and callable(refresh_durability):
+                refresh_durability()
+                durability_proof = getattr(STORE, "durability_proof_sha256", None)
+                proof_valid = (
+                    isinstance(durability_proof, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
+                )
+            durability_verified = bool(
+                proof_valid
+                and verify_durability is not None
+                and verify_durability() is True
+            )
     except Exception:
         durability_verified = False
     durable_store = (

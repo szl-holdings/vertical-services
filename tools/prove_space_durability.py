@@ -246,7 +246,8 @@ def prove(api: Any, revision: str, output: Path) -> dict[str, Any]:
     variables = api.get_space_variables(SPACE)
     if variables["SZL_SOURCE_REVISION"].value != revision:
         raise RuntimeError("deployment source changed during proof")
-    api.add_space_variable(SPACE, "SZL_DURABILITY_SNAPSHOT_BUCKET_PATH", remote, description="Private immutable post-restore snapshot selected by the proof.")
+    # The signed marker and source uniquely determine the immutable snapshot
+    # pointer; no late environment-variable update is needed.
     # Readiness now refreshes the signed digest from the durable receipt. Do
     # not depend on a second asynchronous environment-injection restart.
     deadline = time.monotonic() + 120

@@ -47,7 +47,6 @@ def configure(monkeypatch, database: Path, proof: Path, snapshot: Path, digest: 
         "SZL_DURABILITY_SNAPSHOT_PATH": str(snapshot),
         "SZL_DURABILITY_BUCKET": BUCKET,
         "SZL_DURABILITY_MOUNT_PATH": mount,
-        "SZL_DURABILITY_SNAPSHOT_BUCKET_PATH": "restart-proofs/recovered.sqlite3",
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
@@ -88,7 +87,7 @@ def recovered(tmp_path, monkeypatch):
         "marker_recovered_through_scoped_api": True,
         "bucket_recovered_through_provider_api": True,
         "marker": marker,
-        "snapshot_bucket_path": "restart-proofs/recovered.sqlite3",
+        "snapshot_bucket_path": f"restart-proofs/{SOURCE}-{marker}.sqlite3",
         "snapshot_sha256": snapshot_digest,
     }
     receipt = tmp_path / "durability-proof.json"
@@ -197,6 +196,15 @@ def test_snapshot_must_contain_same_scoped_marker(recovered, tmp_path, monkeypat
         source.backup(destination)
         destination.execute("PRAGMA journal_mode=DELETE")
         destination.commit()
+    proof["snapshot_sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    digest = proof_digest(proof)
+    receipt = database.parent / "durability-proof.json"
+    receipt.write_text(json.dumps({
+        "proof": proof,
+        "signature": hmac.new(KEY.encode(), canonical_proof(proof), hashlib.sha256).hexdigest(),
+    }))
+    monkeypatch.setenv("SZL_DURABILITY_PROOF_SHA256", digest)
+    after.record_durability_proof(digest)
     monkeypatch.setenv("SZL_STATE_PATH", str(database))
     assert after.verify_durability() is False
     # Even the live row alone cannot repair a snapshot lacking the scoped row.
@@ -217,10 +225,38 @@ def test_writability_is_measured_after_startup(tmp_path, monkeypatch):
         return connection
 
     store._connect = read_only_now
+    store._last_write_probe -= 3.0
     assert store.status()["writable"] is False
     assert store.status()["error"] == "STORE_UNAVAILABLE"
     assert store.status()["durability"] == "UNAVAILABLE"
     store._connect = original
+
+
+def test_failed_receipt_does_not_poison_valid_replacement(recovered, monkeypatch):
+    database, receipt, snapshot, proof, after = recovered
+    original = proof["marker"]
+    # A correctly signed but false recovery claim must not record its digest.
+    proof["provider_restart_completed"] = False
+    bad_digest = proof_digest(proof)
+    receipt.write_text(json.dumps({
+        "proof": proof,
+        "signature": hmac.new(KEY.encode(), canonical_proof(proof), hashlib.sha256).hexdigest(),
+    }))
+    monkeypatch.setenv("SZL_DURABILITY_PROOF_SHA256", bad_digest)
+    after.record_durability_proof(bad_digest)
+    assert after.durability_assessment(max_age=0) is False
+    assert after.durability_proof_sha256 == bad_digest  # explicit operator pin, not verifier acceptance
+    # A repaired valid receipt is re-read even while an old digest is recorded.
+    proof["provider_restart_completed"] = True
+    good_digest = proof_digest(proof)
+    receipt.write_text(json.dumps({
+        "proof": proof,
+        "signature": hmac.new(KEY.encode(), canonical_proof(proof), hashlib.sha256).hexdigest(),
+    }))
+    monkeypatch.setenv("SZL_DURABILITY_PROOF_SHA256", good_digest)
+    assert after.durability_assessment(max_age=0) is True
+    assert after.durability_proof_sha256 == good_digest
+    assert proof["marker"] == original
 
 
 def test_unconfigured_store_never_becomes_verified(monkeypatch, tmp_path):

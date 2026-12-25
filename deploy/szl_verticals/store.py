@@ -53,6 +53,11 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
             else "EPHEMERAL_FILE"
         )
         self._lock = threading.RLock()
+        self._last_durability_check = 0.0
+        self._durability_cache = False
+        self._durability_cache_revision: str | None = None
+        self._last_write_probe = 0.0
+        self._write_probe_ok = False
         self.error: str | None = None
         self._error_detail: str | None = None
         # A proof digest is only a record until a trusted verifier binds it to
@@ -116,7 +121,7 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
         self.durability_proof_sha256 = proof_sha256
 
     def refresh_durability_proof(self) -> bool:
-        """Verify a newly installed signed receipt before its digest is recorded."""
+        """Refresh failed or absent proofs; valid cached proofs are inexpensive."""
         verifier = self.durability_verifier
         refresh = getattr(verifier, "refresh", None)
         if not callable(refresh):
@@ -128,6 +133,44 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
             ) is True
         except Exception:
             return False
+
+    def durability_assessment(self, *, max_age: float = 2.0) -> bool:
+        """Single-flight, short-lived assessment keyed by receipt fingerprint."""
+        verifier = self.durability_verifier
+        revision = os.environ.get("SZL_SOURCE_REVISION", "").strip().lower()
+        fingerprint = getattr(verifier, "receipt_fingerprint", lambda: None)()
+        now = time.monotonic()
+        if (
+            fingerprint is not None
+            and fingerprint == self._durability_cache_revision
+            and now - self._last_durability_check < max_age
+        ):
+            return self._durability_cache
+        with self._lock:
+            now = time.monotonic()
+            if (
+                fingerprint is not None
+                and fingerprint == self._durability_cache_revision
+                and now - self._last_durability_check < max_age
+            ):
+                return self._durability_cache
+            verified = False
+            try:
+                if verifier is not None and re.fullmatch(r"[0-9a-f]{40}", revision):
+                    refresh = getattr(verifier, "refresh", None)
+                    if callable(refresh):
+                        verified = refresh(store_path=str(self.path), source_revision=revision) is True
+                    else:
+                        proof = self.durability_proof_sha256
+                        verified = proof is not None and verifier.verify(
+                            store_path=str(self.path), proof_sha256=proof, source_revision=revision,
+                        ) is True
+            except Exception:
+                verified = False
+            self._durability_cache = verified
+            self._durability_cache_revision = fingerprint
+            self._last_durability_check = now
+            return verified
 
     def verify_durability(self) -> bool:
         """Return true only after the bound verifier accepts this proof."""
@@ -152,21 +195,34 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
 
     def _writable_now(self) -> bool:
         """Probe a real write transaction, then roll it back without new evidence."""
+        now = time.monotonic()
         if self.error is not None:
             return False
-        try:
-            with self._lock, closing(self._connect()) as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS store_write_probes (id INTEGER PRIMARY KEY)"
-                )
-                connection.execute("INSERT INTO store_write_probes DEFAULT VALUES")
-                connection.rollback()
+        if self._write_probe_ok and now - self._last_write_probe < 2.0:
             return True
-        except (OSError, sqlite3.Error) as exc:
-            self._error_detail = f"{type(exc).__name__}: {exc}"
-            self.error = STORE_UNAVAILABLE
-            return False
+        with self._lock:
+            now = time.monotonic()
+            if self._write_probe_ok and now - self._last_write_probe < 2.0:
+                return True
+            try:
+                with closing(self._connect()) as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS store_write_probes (id INTEGER PRIMARY KEY)"
+                    )
+                    connection.execute("INSERT INTO store_write_probes DEFAULT VALUES")
+                    connection.rollback()
+                # A successful probe must not erase an existing store error;
+                # established failures remain fail-closed until restart.
+                self._write_probe_ok = True
+                self._last_write_probe = now
+                return True
+            except (OSError, sqlite3.Error) as exc:
+                self._error_detail = f"{type(exc).__name__}: {exc}"
+                self.error = STORE_UNAVAILABLE
+                self._write_probe_ok = False
+                self._last_write_probe = now
+                return False
 
     def status(self) -> dict[str, Any]:
         writable = self._writable_now()
