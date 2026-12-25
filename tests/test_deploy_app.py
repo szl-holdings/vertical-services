@@ -57,12 +57,31 @@ class VerticalServicesContractTests(unittest.TestCase):
         self.assertEqual(build.status_code, 200)
         self.assertFalse(build.json()["receipt_minted"])
         readiness = self.client.get("/readyz")
-        # No durable persistent claim or session-scoped observations exist in
-        # this fixture, so readiness must not be a false green.
+        # Session-scoped readiness remains degraded without durable storage or
+        # observations. An anonymous probe is configuration-only, never tenant
+        # production evidence, and must still fail closed on ephemeral storage.
         self.assertEqual(readiness.status_code, 503)
         self.assertFalse(readiness.json()["ready"])
+        self.assertFalse(readiness.json()["production_ready"])
+        self.assertTrue(readiness.json()["session_observation_required"])
         self.assertEqual(
             readiness.json()["readiness_scope"], "HASHED_CALLER_SESSION"
+        )
+        anonymous = TestClient(self.module.app).get("/readyz")
+        self.assertEqual(anonymous.status_code, 503)
+        self.assertFalse(anonymous.json()["ready"])
+        self.assertFalse(anonymous.json()["production_ready"])
+        self.assertFalse(anonymous.json()["session_observation_required"])
+        self.assertEqual(
+            anonymous.json()["readiness_scope"], "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+        )
+        self.assertTrue(
+            all(
+                item["live_data"]["scope"] == "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+                and item["live_data"]["observations"] is None
+                and item["requirements"]["session_scoped_live_observation"] is None
+                for item in anonymous.json()["verticals"].values()
+            )
         )
         self.assertTrue(
             all(

@@ -6,6 +6,7 @@ import re
 import sqlite3
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 from .contract import (
     ALIASES,
@@ -340,8 +341,9 @@ def vertical_connectors(vertical: str) -> dict[str, Any]:
 
 
 @operational.get("/{vertical}/readyz")
-def vertical_ready(vertical: str, session: OptionalSessionScope) -> dict[str, Any]:
-    return vertical_readiness(vertical, session_scope=session)
+def vertical_ready(vertical: str, session: OptionalSessionScope) -> JSONResponse:
+    payload = vertical_readiness(vertical, session_scope=session)
+    return JSONResponse(payload, status_code=200 if payload["ready"] else 503)
 
 
 @operational.get("/{vertical}/second-brain")

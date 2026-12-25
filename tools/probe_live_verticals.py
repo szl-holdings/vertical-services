@@ -371,7 +371,12 @@ def main() -> int:
                 )
             report["frontier_contracts"].append(contract)
 
-        root = request_with_retry(client, "GET", f"{base}/readyz")
+        root = request_with_retry(
+            client,
+            "GET",
+            f"{base}/readyz",
+            headers={"X-SZL-Session": session},
+        )
         root_body = _json_object(root, "root_readiness") if root.status_code == 200 else {}
         report["root_readiness"] = {
             "http_status": root.status_code,
@@ -399,6 +404,11 @@ def main() -> int:
             report["build_info"]["response_evidence"] = _response_evidence(build_info)
         if root.status_code != 200 or root_body.get("ready") is not True:
             failures.append("root readiness is not closed")
+        if (
+            root_body.get("readiness_scope") != "HASHED_CALLER_SESSION"
+            or root_body.get("production_ready") is not True
+        ):
+            failures.append("root readiness is not bound to production evidence for the supplied session")
         if (
             build_info.status_code != 200
             or build.get("state") != "OBSERVED"

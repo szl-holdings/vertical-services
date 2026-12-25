@@ -150,6 +150,14 @@ def successful_handler():
         path = request.url.path
         if path.endswith("/fetch"):
             return httpx.Response(200, json=observation())
+        if path == "/readyz":
+            assert request.headers["X-SZL-Session"] == "PRIVATE_SESSION_FIXTURE"
+            return httpx.Response(200, json={
+                "ready": True,
+                "production_ready": True,
+                "readiness_scope": "HASHED_CALLER_SESSION",
+                "live_data": {"observed_in_scope": True},
+            })
         if path.endswith("/readyz"):
             return httpx.Response(200, json={"ready": True, "live_data": {"observed_in_scope": True}})
         if path == "/api/build-info":
@@ -188,6 +196,25 @@ def test_complete_success_remains_pass(monkeypatch, tmp_path):
     assert report["status"] == "PASS" and report["complete"] is True
     assert len(report["probes"]) == 11 and len(report["experiences"]) == 6
     assert "request_failure" not in report and sleeps == []
+
+
+def test_anonymous_configuration_green_cannot_pass_scoped_root_probe(monkeypatch, tmp_path):
+    successful = successful_handler()
+
+    def handler(request):
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={
+                "ready": True,
+                "production_ready": False,
+                "readiness_scope": "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS",
+            })
+        return successful(request)
+
+    probe, output, sleeps = setup_main(monkeypatch, tmp_path, handler)
+    assert probe.main() == 1
+    report = json.loads(output.read_text())
+    assert report["status"] == "FAIL" and report["complete"] is False
+    assert "root readiness is not bound to production evidence for the supplied session" in report["failures"]
 
 
 @pytest.mark.parametrize(

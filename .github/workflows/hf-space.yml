@@ -61,7 +61,7 @@ jobs:
           python -m pip check
           python -m compileall -q deploy tools tests
           python -m pytest tests -q
-      - name: Build container and close local smoke routes
+      - name: Build container and smoke routes with explicit degraded readiness
         shell: bash
         run: |
           set -euo pipefail
@@ -72,22 +72,44 @@ jobs:
             --env SZL_STATE_PATH=/tmp/szl-vertical-services.sqlite3 \
             szl-vertical-services:test)"
           trap 'docker logs "$cid" || true; docker rm --force "$cid" >/dev/null 2>&1 || true' EXIT
+          # This container intentionally has an ephemeral store and no caller
+          # observation. Use liveness for startup, then verify /readyz fails closed.
           for attempt in $(seq 1 30); do
-            if curl --fail --silent --show-error http://127.0.0.1:7860/readyz >/dev/null; then break; fi
-            if [ "$attempt" -eq 30 ]; then echo '::error::container readiness did not converge'; exit 1; fi
+            if curl --fail --silent --show-error http://127.0.0.1:7860/healthz >/dev/null; then break; fi
+            if [ "$attempt" -eq 30 ]; then echo '::error::container health did not converge'; exit 1; fi
             sleep 1
           done
           for path in \
-            / /healthz /readyz /api/build-info /api/source \
+            / /healthz /api/build-info /api/source \
             /.well-known/szl-source.json /api/catalog /api/verticals \
             /sentra/healthz /lyte/healthz /killinchu/healthz /vessels/healthz \
             /finance/healthz /terra/healthz /counsel/healthz \
             /api/verticals/sentra/anatomy /api/verticals/lyte/formulas \
-            /api/verticals/killinchu/connectors /api/verticals/finance/readyz \
+            /api/verticals/killinchu/connectors /api/verticals/finance/anatomy \
             /api/verticals/terra/anatomy /api/verticals/counsel/formulas \
             /api/verticals/terra/published-briefs; do
             curl --fail --silent --show-error "http://127.0.0.1:7860${path}" >/dev/null
           done
+          python - <<'PY'
+          import json
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          try:
+              with urlopen("http://127.0.0.1:7860/readyz", timeout=5) as response:
+                  status = response.status
+                  payload = json.load(response)
+          except HTTPError as error:
+              status = error.code
+              payload = json.load(error)
+
+          assert status == 503, (status, payload)
+          assert payload["ready"] is False
+          assert payload["production_ready"] is False
+          assert payload["readiness_scope"] == "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+          assert payload["store"]["durability"] == "EPHEMERAL_FILE"
+          assert payload["durability_verification"] == "RESTART_RESTORE_NOT_RUN"
+          PY
           python tools/verify_runtime_identity.py \
             --base-url http://127.0.0.1:7860 \
             --expected-revision "$GITHUB_SHA"
@@ -293,7 +315,7 @@ jobs:
       require-default-branch-tip: true
       restart-space: true
       wait-running: 1200
-      smoke-paths: '["/","/healthz","/readyz","/api/build-info","/api/source","/.well-known/szl-source.json","/api/catalog","/api/verticals","/sentra/healthz","/lyte/healthz","/killinchu/healthz","/vessels/healthz","/finance/healthz","/terra/healthz","/counsel/healthz","/api/verticals/sentra/anatomy","/api/verticals/lyte/formulas","/api/verticals/killinchu/connectors","/api/verticals/finance/readyz","/api/verticals/terra/anatomy","/api/verticals/counsel/formulas","/api/verticals/terra/published-briefs"]'
+      smoke-paths: '["/","/healthz","/readyz","/api/build-info","/api/source","/.well-known/szl-source.json","/api/catalog","/api/verticals","/sentra/healthz","/lyte/healthz","/killinchu/healthz","/vessels/healthz","/finance/healthz","/terra/healthz","/counsel/healthz","/api/verticals/sentra/anatomy","/api/verticals/lyte/formulas","/api/verticals/killinchu/connectors","/api/verticals/finance/anatomy","/api/verticals/terra/anatomy","/api/verticals/counsel/formulas","/api/verticals/terra/published-briefs"]'
     secrets:
       HF_TOKEN: ${{ secrets.HF_ORG_TOKEN || secrets.HF_ORG_TOKEN1 || secrets.HF_TOKEN || secrets.HF_WRITE_TOKEN }}
 

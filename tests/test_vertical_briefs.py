@@ -212,7 +212,7 @@ def test_readiness_redacts_store_diagnostic_and_stays_degraded(runtime, monkeypa
     store.error = SYNTHETIC_ERROR
 
     nested = client.get("/api/verticals/terra/readyz")
-    assert nested.status_code == 200
+    assert nested.status_code == 503
     body = nested.json()
     assert body["ready"] is False and body["status"] == "DEGRADED"
     assert body["requirements"]["observation_store_writable"] is False

@@ -252,8 +252,16 @@ def root_health() -> dict:
 
 @app.get("/readyz")
 def readiness(session: OptionalSessionScope) -> JSONResponse:
+    # The anonymous infrastructure probe is a configuration gate, not a tenant
+    # observation query. The scoped post-deployment probe separately requires
+    # observations in every vertical before it can report production success.
+    configuration_only = session is None
     verticals = {
-        engine: vertical_readiness(engine, session_scope=session)
+        engine: vertical_readiness(
+            engine,
+            session_scope=session,
+            configuration_only=configuration_only,
+        )
         for engine in ENGINES
     }
     build = _build_info()
@@ -262,7 +270,9 @@ def readiness(session: OptionalSessionScope) -> JSONResponse:
         "ready": ready,
         "service": "szl-vertical-services",
         "version": VERSION,
-        "readiness_scope": "HASHED_CALLER_SESSION" if session else "NOT_SCOPED_NO_GLOBAL_COUNTS",
+        "readiness_scope": "HASHED_CALLER_SESSION" if session else "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS",
+        "production_ready": False if configuration_only else ready,
+        "session_observation_required": not configuration_only,
         "configuration_ready": all(
             item["configuration_ready"] for item in verticals.values()
         ),
