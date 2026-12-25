@@ -1,0 +1,3 @@
+# Hub frontmatter and byte-pinned browser assets must survive Windows checkout.
+README.md text eol=lf
+deploy/szl_verticals/vendor/three.webgpu.min.js -text

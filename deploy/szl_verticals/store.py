@@ -10,7 +10,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from szl_verticals.replay_store import REPLAY_SCHEMA, ReplayStoreMixin
 from szl_verticals.briefs import BRIEF_SCHEMA, BriefStoreMixin
@@ -20,6 +20,13 @@ _LOGGER = logging.getLogger(__name__)
 # Fixed public value for a failed store. Raw exception detail never leaves
 # the process through status(); it is kept in ``_error_detail`` and the log.
 STORE_UNAVAILABLE = "STORE_UNAVAILABLE"
+
+
+class DurabilityVerifier(Protocol):
+    def verify(
+        self, *, store_path: str, proof_sha256: str, source_revision: str
+    ) -> bool: ...
+
 
 class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
     """Small bounded observation ledger.
@@ -46,8 +53,18 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
             else "EPHEMERAL_FILE"
         )
         self._lock = threading.RLock()
+        self._last_durability_check = 0.0
+        self._durability_cache = False
+        self._durability_cache_revision: str | None = None
+        self._last_write_probe = 0.0
+        self._write_probe_ok = False
         self.error: str | None = None
         self._error_detail: str | None = None
+        # A proof digest is only a record until a trusted verifier binds it to
+        # this exact store path and source revision.  No verifier is configured
+        # by default, so persistence remains unproven.
+        self.durability_verifier: DurabilityVerifier | None = None
+        self.durability_proof_sha256: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with closing(self._connect()) as connection:
@@ -91,10 +108,127 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
         connection.row_factory = sqlite3.Row
         return connection
 
+    def record_durability_proof(self, proof_sha256: str) -> None:
+        """Record a proof digest without treating it as verification.
+
+        This is an internal release-process method, not an HTTP endpoint.  A
+        separate trusted verifier must validate the proof against this store's
+        path and the exact source revision before readiness can use it.
+        """
+
+        if re.fullmatch(r"[0-9a-f]{64}", proof_sha256) is None:
+            raise ValueError("durability proof must be a lowercase SHA-256 digest")
+        self.durability_proof_sha256 = proof_sha256
+
+    def refresh_durability_proof(self) -> bool:
+        """Refresh failed or absent proofs; valid cached proofs are inexpensive."""
+        verifier = self.durability_verifier
+        refresh = getattr(verifier, "refresh", None)
+        if not callable(refresh):
+            return False
+        try:
+            return refresh(
+                store_path=str(self.path),
+                source_revision=os.environ.get("SZL_SOURCE_REVISION", "").strip().lower(),
+            ) is True
+        except Exception:
+            return False
+
+    def durability_assessment(self, *, max_age: float = 2.0) -> bool:
+        """Single-flight, short-lived assessment keyed by receipt fingerprint."""
+        verifier = self.durability_verifier
+        revision = os.environ.get("SZL_SOURCE_REVISION", "").strip().lower()
+        fingerprint = getattr(verifier, "receipt_fingerprint", lambda: None)()
+        now = time.monotonic()
+        if (
+            fingerprint is not None
+            and fingerprint == self._durability_cache_revision
+            and now - self._last_durability_check < max_age
+        ):
+            return self._durability_cache
+        with self._lock:
+            now = time.monotonic()
+            if (
+                fingerprint is not None
+                and fingerprint == self._durability_cache_revision
+                and now - self._last_durability_check < max_age
+            ):
+                return self._durability_cache
+            verified = False
+            try:
+                if verifier is not None and re.fullmatch(r"[0-9a-f]{40}", revision):
+                    refresh = getattr(verifier, "refresh", None)
+                    if callable(refresh):
+                        verified = refresh(store_path=str(self.path), source_revision=revision) is True
+                    else:
+                        proof = self.durability_proof_sha256
+                        verified = proof is not None and verifier.verify(
+                            store_path=str(self.path), proof_sha256=proof, source_revision=revision,
+                        ) is True
+            except Exception:
+                verified = False
+            self._durability_cache = verified
+            self._durability_cache_revision = fingerprint
+            self._last_durability_check = now
+            return verified
+
+    def verify_durability(self) -> bool:
+        """Return true only after the bound verifier accepts this proof."""
+
+        verifier = self.durability_verifier
+        proof = self.durability_proof_sha256
+        source_revision = os.environ.get("SZL_SOURCE_REVISION", "").strip().lower()
+        if (
+            verifier is None
+            or proof is None
+            or re.fullmatch(r"[0-9a-f]{40}", source_revision) is None
+        ):
+            return False
+        try:
+            return verifier.verify(
+                store_path=str(self.path),
+                proof_sha256=proof,
+                source_revision=source_revision,
+            ) is True
+        except Exception:
+            return False
+
+    def _writable_now(self) -> bool:
+        """Probe a real write transaction, then roll it back without new evidence."""
+        now = time.monotonic()
+        if self.error is not None:
+            return False
+        if self._write_probe_ok and now - self._last_write_probe < 2.0:
+            return True
+        with self._lock:
+            now = time.monotonic()
+            if self._write_probe_ok and now - self._last_write_probe < 2.0:
+                return True
+            try:
+                with closing(self._connect()) as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS store_write_probes (id INTEGER PRIMARY KEY)"
+                    )
+                    connection.execute("INSERT INTO store_write_probes DEFAULT VALUES")
+                    connection.rollback()
+                # A successful probe must not erase an existing store error;
+                # established failures remain fail-closed until restart.
+                self._write_probe_ok = True
+                self._last_write_probe = now
+                return True
+            except (OSError, sqlite3.Error) as exc:
+                self._error_detail = f"{type(exc).__name__}: {exc}"
+                self.error = STORE_UNAVAILABLE
+                self._write_probe_ok = False
+                self._last_write_probe = now
+                return False
+
     def status(self) -> dict[str, Any]:
+        writable = self._writable_now()
         return {
-            "writable": self.error is None,
-            "durability": self.durability if self.error is None else "UNAVAILABLE",
+            "writable": writable,
+            "durability": self.durability if writable else "UNAVAILABLE",
             "configured_path": bool(os.environ.get("SZL_STATE_PATH", "").strip()),
             "persistent_claim_explicit": self.durability == "PERSISTENT_CONFIGURED",
             "error": None if self.error is None else STORE_UNAVAILABLE,
@@ -238,17 +372,28 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
     def counts(self, *, vertical: str, session_scope: str | None = None) -> dict[str, int]:
         if self.error:
             return {"observations": 0, "connectors_observed": 0}
-        where = "vertical=?"
-        params: list[Any] = [vertical]
+        now = self._clock()
+        where = "vertical=? AND observed_at <= ? AND expires_at > ?"
+        params: list[Any] = [vertical, now, now]
         if session_scope is not None:
             where += " AND session_scope=?"
             params.append(session_scope)
+        # A historical row is not live evidence after expiry or withdrawal.
+        where += """
+            AND NOT EXISTS (
+                SELECT 1 FROM evidence_withdrawals w
+                WHERE w.vertical=connector_observations.vertical
+                  AND w.session_scope=connector_observations.session_scope
+                  AND w.payload_sha256=connector_observations.payload_sha256
+            )
+        """
         with self._lock, closing(self._connect()) as connection:
             row = connection.execute(
                 f"""
                 SELECT COUNT(*) AS observations,
                        COUNT(DISTINCT connector_id) AS connectors_observed
-                FROM connector_observations WHERE {where} AND state='OBSERVED'
+                FROM connector_observations
+                WHERE {where} AND state='OBSERVED'
                 """,
                 params,
             ).fetchone()
@@ -259,3 +404,8 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
 
 
 STORE = ObservationStore()
+
+# Optional provider-bound proof; absence or invalidity remains unverified.
+from szl_verticals.durability import configure_store_durability
+
+configure_store_durability(STORE)

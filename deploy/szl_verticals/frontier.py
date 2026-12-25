@@ -190,7 +190,7 @@ def frontier_state(vertical: str) -> dict[str, Any]:
     requested = vertical.strip().lower()
     canonical = canonical_vertical(requested)
     profile = VERTICALS[canonical]
-    readiness = vertical_readiness(canonical)
+    readiness = vertical_readiness(canonical, configuration_only=True)
     return {
         "schema": "szl.vertical-frontier/v3",
         "requested_vertical": requested,

@@ -11,8 +11,8 @@ from typing import Any
 
 from fastapi import APIRouter, Query
 
-from .core import SessionScope
-from .sentra import EvaluateRequest, sentra_evaluate
+from .core import PrincipalScope, SessionScope
+from .sentra import EvaluateRequest, evaluate_for_vertical
 from .vessels import Position, TRACKS, fleet_risk, vessel_risk, vessels_ingest
 
 killinchu = APIRouter(prefix="/killinchu", tags=["killinchu"])
@@ -53,8 +53,9 @@ def killinchu_health() -> dict[str, Any]:
 def killinchu_defense_evaluate(
     request: EvaluateRequest,
     session: SessionScope,
+    principal: PrincipalScope,
 ) -> dict[str, Any]:
-    result = sentra_evaluate(request, session)
+    result = evaluate_for_vertical(request, session, principal, "killinchu")
     return {
         **result,
         "vertical": "killinchu",

@@ -46,7 +46,12 @@ def main() -> int:
     anatomy = require(client.get(f"/api/verticals/{vertical}/anatomy"))
     formulas = require(client.get(f"/api/verticals/{vertical}/formulas"))
     connectors = require(client.get(f"/api/verticals/{vertical}/connectors"))
-    readiness = require(client.get(f"/api/verticals/{vertical}/readyz"))
+    readiness_response = client.get(f"/api/verticals/{vertical}/readyz")
+    if readiness_response.status_code not in (200, 503):
+        require(readiness_response)
+    readiness = readiness_response.json()
+    if type(readiness.get("ready")) is not bool:
+        raise RuntimeError("readiness response has no boolean ready state")
     brain = require(client.get(f"/api/verticals/{vertical}/second-brain"))
 
     if health["service"] != vertical:
@@ -63,6 +68,9 @@ def main() -> int:
         raise RuntimeError("source binding is not observed")
     if not readiness["requirements"]["observation_store_writable"]:
         raise RuntimeError("observation store is not writable")
+    # This is a hashed-session backend contract check, not production admission. Never
+    # print an unqualified PASS while the underlying readiness is degraded.
+    evidence_status = "PASS" if readiness["ready"] is True else "DEGRADED"
     if brain["effectors_enabled"]:
         raise RuntimeError("public effectors must remain disabled")
     if vertical == "killinchu":
@@ -75,7 +83,11 @@ def main() -> int:
         json.dumps(
             {
                 "vertical": vertical,
-                "status": "PASS",
+                "status": evidence_status,
+                "evidence_scope": "HASHED_SESSION_BACKEND_CONTRACT",
+                "production_admission_claimed": False,
+                "ready": readiness["ready"],
+                "durability_verification": readiness["durability_verification"],
                 "health": health["status"],
                 "organs": len(anatomy["organs"]),
                 "formulas": formulas["count"],

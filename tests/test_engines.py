@@ -4,10 +4,15 @@ These tests exercise the combined deployment app and preserve the legacy
 ``/vessels`` compatibility route while asserting that Killinchu is the only
 canonical defense-and-maritime vertical.
 """
+import hashlib
+import json
 import os
 import sys
 import tempfile
+from collections import defaultdict, deque
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
@@ -26,6 +31,39 @@ client = TestClient(
     vertical.app,
     headers={"X-SZL-Session": "pytest-session-token-0123456789012345"},
 )
+
+from szl_verticals.core import Principal, principal_scope  # noqa: E402
+import szl_verticals.sentra as sentra_module  # noqa: E402
+from szl_verticals.sentra import SENTRA_POLICY_REVISION  # noqa: E402
+
+
+@contextmanager
+def authenticated_principal():
+    principal = Principal(
+        subject="ops",
+        tenant="tenant-a",
+        tier="operator",
+        policy_revision=SENTRA_POLICY_REVISION,
+        authentication_revision="auth@1",
+        resource_prefixes=("prod", "db"),
+        session_scope_sha256=hashlib.sha256(
+            b"pytest-session-token-0123456789012345"
+        ).hexdigest(),
+    )
+    vertical.app.dependency_overrides[principal_scope] = lambda: principal
+    try:
+        yield principal
+    finally:
+        vertical.app.dependency_overrides.pop(principal_scope, None)
+
+
+def evidence_snapshot():
+    return SimpleNamespace(
+        state="COMPLETE",
+        records_json=json.dumps([{"payload_sha256": "a" * 64}]),
+        blockers=(),
+        fresh_at=lambda _now: True,
+    )
 
 
 def test_root_healthz():
@@ -65,23 +103,30 @@ def test_root_healthz_source_unavailable_is_not_measured():
     assert body["truth_label"] != "MEASURED"
 
 
-def test_sentra_allow_path():
-    response = client.post(
-        "/sentra/v1/evaluate",
-        json={
-            "actor": "ops",
-            "action": "deploy",
-            "resource": "prod/api",
-            "risk_score": 0.2,
-            "authenticated": True,
-            "tier": "operator",
-            "evidence": ["ticket-1"],
-        },
-    )
-    assert response.status_code == 200
+def test_sentra_allow_requires_server_principal_policy_and_scoped_evidence():
+    with authenticated_principal(), patch(
+        "szl_verticals.sentra.resolve_evidence", return_value=evidence_snapshot()
+    ):
+        response = client.post(
+            "/sentra/v1/evaluate",
+            json={
+                "action": "read",
+                "resource": "prod/api",
+                "evidence_sha256": ["a" * 64],
+            },
+        )
+    assert response.status_code == 200, response.text
     body = response.json()
-    assert body["decision"] == "ALLOW"
+    assert body["decision"] == "ALLOW_READ_REVIEW"
+    assert body["decision_scope"] == "READ_ONLY_REVIEW_ONLY"
+    assert body["authorization"] == "NOT_GRANTED"
     assert body["failed_gates"] == []
+    assert body["actor"] == "ops"
+    assert body["tenant_id_sha256"] != "tenant-a"
+    assert body["risk_score"] == 0.1
+    assert body["evidence"]["ledger_verified"] is True
+    assert body["evidence"]["independent_verification"] == "NOT_RUN"
+    assert body["execution_state"] == "NOT_EXECUTED"
     assert body["truth_label"] == "MEASURED"
     assert len(body["signature"]) == 64
 
@@ -89,37 +134,177 @@ def test_sentra_allow_path():
 def test_sentra_deny_by_default():
     response = client.post(
         "/sentra/v1/evaluate",
-        json={
-            "actor": "anonymous",
-            "action": "delete",
-            "resource": "prod:ledger",
-            "risk_score": 0.9,
-            "authenticated": False,
-            "tier": "untrusted",
-            "evidence": [],
-        },
+        json={"action": "delete", "resource": "prod:ledger"},
     )
     assert response.status_code == 200
     body = response.json()
     assert body["decision"] == "DENY"
+    assert body["actor"] == "UNAUTHENTICATED"
+    assert body["risk_score"] is None
+    assert "g8_read_only_unattended" in body["failed_gates"]
     assert len(body["failed_gates"]) >= 4
 
 
-def test_sentra_verdicts_recorded():
-    client.post(
+def test_sentra_rejects_caller_identity_assertions():
+    response = client.post(
         "/sentra/v1/evaluate",
         json={
-            "actor": "ops2",
+            "actor": "ops",
             "action": "read",
-            "resource": "db:table",
+            "resource": "prod/api",
             "authenticated": True,
-            "tier": "operator",
-            "evidence": ["e1"],
+            "tier": "admin",
+            "risk_score": 0.0,
+            "evidence": ["ticket-1"],
         },
     )
-    response = client.get("/sentra/v1/verdicts")
+    assert response.status_code == 422
+
+
+def test_sentra_verdicts_recorded_in_principal_scope():
+    with authenticated_principal(), patch(
+        "szl_verticals.sentra.resolve_evidence", return_value=evidence_snapshot()
+    ):
+        posted = client.post(
+            "/sentra/v1/evaluate",
+            json={
+                "action": "read",
+                "resource": "db:table",
+                "evidence_sha256": ["a" * 64],
+            },
+        )
+        assert posted.status_code == 200
+        response = client.get("/sentra/v1/verdicts")
     assert response.status_code == 200
     assert response.json()["count"] >= 1
+    assert response.json()["scope"] == "PRINCIPAL_BOUND"
+    assert all(item["actor"] == "ops" for item in response.json()["verdicts"])
+
+
+def test_sentra_denies_out_of_scope_resources_and_unattended_writes():
+    with authenticated_principal(), patch(
+        "szl_verticals.sentra.resolve_evidence", return_value=evidence_snapshot()
+    ):
+        for resource in (
+            "other/secret",
+            "prod/../secret",
+            "prod/%2e%2e/secret",
+            "prod/%252e%252e/secret",
+            "prod:%2e%2e:secret",
+            "prod\\secret",
+        ):
+            outside = client.post(
+                "/sentra/v1/evaluate",
+                json={
+                    "action": "read",
+                    "resource": resource,
+                    "evidence_sha256": ["a" * 64],
+                },
+            )
+            assert outside.json()["decision"] == "DENY", resource
+            assert "g3_resource_scoped" in outside.json()["failed_gates"], resource
+        write = client.post(
+            "/sentra/v1/evaluate",
+            json={
+                "action": "deploy",
+                "resource": "prod/api",
+                "evidence_sha256": ["a" * 64],
+            },
+        )
+    assert write.json()["decision"] == "DENY"
+    assert "g8_read_only_unattended" in write.json()["failed_gates"]
+
+
+def test_sentra_rejects_principal_with_unbound_session():
+    other = TestClient(
+        vertical.app,
+        headers={"X-SZL-Session": "another-session-token-0123456789012345"},
+    )
+    with authenticated_principal(), patch(
+        "szl_verticals.sentra.resolve_evidence", return_value=evidence_snapshot()
+    ):
+        response = other.post(
+            "/sentra/v1/evaluate",
+            json={
+                "action": "read",
+                "resource": "prod/api",
+                "evidence_sha256": ["a" * 64],
+            },
+        )
+        history = other.get("/sentra/v1/verdicts")
+    assert response.status_code == 200
+    assert response.json()["decision"] == "DENY"
+    assert response.json()["session_binding_verified"] is False
+    assert history.status_code == 200
+    assert history.json()["count"] == 0
+    assert history.json()["scope"] == "UNAUTHENTICATED_NO_HISTORY"
+
+
+def test_rate_limit_is_not_reset_by_caller_session():
+    principal = Principal(
+        subject="rate-user",
+        tenant="rate-tenant",
+        tier="operator",
+        policy_revision=SENTRA_POLICY_REVISION,
+        authentication_revision="auth@1",
+        resource_prefixes=("prod",),
+    )
+    vertical = "rate-contract-test"
+    assert sentra_module._rate_ok(vertical, principal, limit=2)
+    assert sentra_module._rate_ok(vertical, principal, limit=2)
+    assert not sentra_module._rate_ok(vertical, principal, limit=2)
+    assert sentra_module._rate_ok("anonymous-rate-contract-test", None, limit=1)
+    assert not sentra_module._rate_ok("anonymous-rate-contract-test", None, limit=1)
+
+
+def test_state_scope_registry_is_bounded(monkeypatch):
+    monkeypatch.setattr(sentra_module, "MAX_STATE_SCOPES", 2)
+    registry = defaultdict(list)
+    order = deque()
+    for index in range(5):
+        key = ("scope-test", index)
+        sentra_module._register_scope(registry, order, key)
+        registry[key].append(index)
+    assert len(registry) == 2
+    assert len(order) == 2
+
+
+def test_sentra_rejects_duplicate_evidence_references():
+    response = client.post(
+        "/sentra/v1/evaluate",
+        json={
+            "action": "read",
+            "resource": "prod/api",
+            "evidence_sha256": ["a" * 64, "a" * 64],
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_killinchu_defense_route_threads_principal_and_vertical():
+    response = client.post(
+        "/killinchu/v1/defense/evaluate",
+        json={"action": "read", "resource": "prod/api"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["decision"] == "DENY"
+    assert response.json()["vertical"] == "killinchu"
+
+    with authenticated_principal(), patch(
+        "szl_verticals.sentra.resolve_evidence", return_value=evidence_snapshot()
+    ) as resolver:
+        allowed = client.post(
+            "/killinchu/v1/defense/evaluate",
+            json={
+                "action": "read",
+                "resource": "prod/api",
+                "evidence_sha256": ["a" * 64],
+            },
+        )
+    assert allowed.status_code == 200
+    assert allowed.json()["decision"] == "ALLOW_READ_REVIEW"
+    assert allowed.json()["vertical"] == "killinchu"
+    assert resolver.call_args.kwargs["vertical"] == "killinchu"
 
 
 def test_lyte_summary_and_unknown_stream():
@@ -131,6 +316,26 @@ def test_lyte_summary_and_unknown_stream():
     assert body["n"] == 25
     assert body["min"] == 0.0 and body["max"] == 24.0
     assert client.get("/lyte/v1/summary", params={"stream": "nope"}).status_code == 404
+
+
+def test_lyte_zero_baseline_deviation_is_unknown_not_a_drift_claim():
+    for _ in range(20):
+        client.post(
+            "/lyte/v1/metrics",
+            json={"stream": "constant-zero-variance", "value": 7.0},
+        )
+    response = client.get(
+        "/lyte/v1/drift", params={"stream": "constant-zero-variance"}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["baseline_stdev"] == 0.0
+    assert body["z_shift"] is None
+    assert body["drift_detected"] is None
+    assert body["drift_state"] == "UNKNOWN"
+    assert body["analysis_state"] == "NOT_RUN"
+    assert body["unavailable_reason"] == "ZERO_BASELINE_DEVIATION"
+    assert body["truth_label"] == "UNAVAILABLE"
 
 
 def test_killinchu_maritime_dark_gap_and_speed_anomaly():

@@ -32,9 +32,25 @@ def stats(values):
         "last": values[-1],
     }
     if len(values) >= 20:
-        baseline, recent = values[:-10], values[-10:]
-        z = (statistics.fmean(recent) - statistics.fmean(baseline)) / (statistics.pstdev(baseline) or 1e-9)
-        summary.update(drift_z=round(z, 3), drift="DRIFT" if abs(z) > 2 else "STABLE")
+        # Match the canonical default split=0.5 pivot exactly.
+        pivot = min(len(values) - 1, max(1, int(len(values) * 0.5)))
+        baseline, recent = values[:pivot], values[pivot:]
+        baseline_stdev = statistics.pstdev(baseline)
+        if baseline_stdev == 0:
+            summary.update(
+                drift_z=None,
+                drift="UNKNOWN",
+                drift_state="NOT_RUN",
+                unavailable_reason="ZERO_BASELINE_DEVIATION",
+            )
+        else:
+            z = (statistics.fmean(recent) - statistics.fmean(baseline)) / baseline_stdev
+            summary.update(
+                drift_z=round(z, 3),
+                drift="DRIFT" if abs(z) > 2 else "STABLE",
+                drift_state="RUN",
+                unavailable_reason=None,
+            )
     return summary
 
 
@@ -49,7 +65,7 @@ h1{margin:0;font-size:36px}
 .card{background:#161b22;border:1px solid #242b36;padding:16px}
 .k{color:#8b97a8;font-size:12px;text-transform:uppercase}
 .v{font:700 30px/1 ui-monospace,monospace;margin:8px 0}
-.drift{color:#f5c542}.ok{color:#6ee7b7}
+.drift{color:#f5c542}.ok{color:#6ee7b7}.unknown{color:#8b97a8}
 </style></head>
 <body>
 <header>
@@ -62,7 +78,7 @@ async function load(){
   const j = await (await fetch('/v1/summary')).json();
   g.innerHTML = Object.entries(j.streams).map(([n,s])=>{
     if(!s) return '';
-    const cls = s.drift==='DRIFT'?'drift':'ok';
+    const cls = s.drift==='DRIFT'?'drift':s.drift==='UNKNOWN'?'unknown':'ok';
     return `<div class="card"><div class="k">${n}</div><div class="v">${s.last.toFixed(3)}</div><div class="${cls}">${s.drift||'WARMING'} z=${s.drift_z??'n/a'}</div></div>`;
   }).join('');
 }
@@ -100,11 +116,18 @@ def summary():
 @app.get("/v1/drift")
 def drift():
     alerts = []
+    unknown = []
     for name, points in METRICS.items():
         summary_row = stats([value for _, value in points]) or {}
         if summary_row.get("drift") == "DRIFT":
             alerts.append({"stream": name, "drift_z": summary_row["drift_z"]})
-    return {"truth": "SAMPLE", "alerts": alerts, "threshold_z": 2.0}
+        elif summary_row.get("drift") == "UNKNOWN":
+            unknown.append({
+                "stream": name,
+                "state": "NOT_RUN",
+                "reason": summary_row.get("unavailable_reason", "UNKNOWN"),
+            })
+    return {"truth": "SAMPLE", "alerts": alerts, "unknown": unknown, "threshold_z": 2.0}
 
 
 @app.get("/v1/stream/{name}")

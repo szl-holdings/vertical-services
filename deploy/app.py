@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import html
 import json
+import secrets
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -22,6 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from szl_verticals.core import (
     ENGINES,
+    OptionalSessionScope,
     RUNTIME_SOURCE_IDENTITY_FIELDS,
     SOURCE_REPOSITORY,
     VERSION,
@@ -48,6 +50,8 @@ from szl_verticals.holo3d import HOLO3D_CSS, HOLO3D_JS, HOLO3D_PANEL_HTML
 from szl_verticals.holo_engine import ENGINE_ROUTE, ENGINE_SHA256, load_pinned_engine
 from szl_verticals.terra import terra
 from szl_verticals.vessels import vessels
+
+RUNTIME_INSTANCE_ID = secrets.token_hex(32)
 
 app = FastAPI(
     title="SZL Vertical Services",
@@ -208,6 +212,8 @@ def root_health() -> dict:
         "status": "ok" if source_ready else "source-unavailable",
         "service": "szl-vertical-services",
         "version": VERSION,
+        # Random per-process identity for restart evidence; not a durable ID.
+        "runtime_instance_id": RUNTIME_INSTANCE_ID,
         "engines": list(ENGINES),
         "routes": {engine: f"/{engine}/healthz" for engine in ENGINES},
         "compatibility_routes": {
@@ -250,26 +256,54 @@ def root_health() -> dict:
 
 
 @app.get("/readyz")
-def readiness() -> JSONResponse:
-    verticals = {engine: vertical_readiness(engine) for engine in ENGINES}
+def readiness(session: OptionalSessionScope) -> JSONResponse:
+    # The anonymous infrastructure probe is a configuration gate, not a tenant
+    # observation query. The scoped post-deployment probe separately requires
+    # observations in every vertical before it can report production success.
+    configuration_only = session is None
+    verticals = {
+        engine: vertical_readiness(
+            engine,
+            session_scope=session,
+            configuration_only=configuration_only,
+        )
+        for engine in ENGINES
+    }
     build = _build_info()
     ready = all(item["ready"] for item in verticals.values()) and _source_ready(build)
     payload = {
         "ready": ready,
         "service": "szl-vertical-services",
         "version": VERSION,
+        "readiness_scope": "HASHED_CALLER_SESSION" if session else "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS",
+        "production_ready": False if configuration_only else ready,
+        "session_observation_required": not configuration_only,
+        "configuration_ready": all(
+            item["configuration_ready"] for item in verticals.values()
+        ),
         "verticals": {
             engine: {
                 "ready": item["ready"],
                 "status": item["status"],
+                "configuration_ready": item["configuration_ready"],
+                "production_ready": item["production_ready"],
+                "readiness_mode": item["readiness_mode"],
                 "requirements": item["requirements"],
                 "live_data": item["live_data"],
+                "durability_verification": item["durability_verification"],
             }
             for engine, item in verticals.items()
         },
         "build": build["build"],
         **{field: build[field] for field in RUNTIME_SOURCE_IDENTITY_FIELDS},
         "store": STORE.status(),
+        "durability_verification": (
+            "RESTART_RESTORE_VERIFIED_BY_SERVER"
+            if all(item["requirements"]["durability_proof_recorded"] for item in verticals.values())
+            else "PROOF_RECORDED_UNVERIFIED"
+            if any(item["durability_proof_sha256"] for item in verticals.values())
+            else "RESTART_RESTORE_NOT_RUN"
+        ),
         "intelligence_plan_ready": True,
         "inference_requires_operator_model_binding": True,
         "truth_label": _health_truth_label(ready),

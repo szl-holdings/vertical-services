@@ -79,7 +79,8 @@ def run_model(cases: list[dict]) -> list[dict]:
         js_path.write_text(harness, encoding="utf-8")
         in_path.write_text(json.dumps(cases), encoding="utf-8")
         result = subprocess.run(
-            [node, str(js_path), str(in_path)], capture_output=True, text=True, timeout=60, check=False
+            [node, str(js_path), str(in_path)], capture_output=True, text=True,
+            encoding="utf-8", timeout=60, check=False
         )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)

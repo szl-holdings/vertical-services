@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -50,11 +51,22 @@ def dataset(**changes):
 @pytest.fixture
 def context(monkeypatch, tmp_path):
     monkeypatch.setenv("SZL_STATE_PATH", str(tmp_path / "observations.sqlite3"))
+    monkeypatch.setenv("SZL_STATE_DURABILITY", "persistent")
     monkeypatch.setenv("SZL_SOURCE_REVISION", "4" * 40)
     # A configured inference credential must not change the public catalog scope.
     monkeypatch.setenv("HF_TOKEN", "fixture-token-never-sent")
     db = ObservationStore()
     assert db.error is None
+    # Synthetic unit-test proof and verifier only; production requires an
+    # independent check bound to this path and source revision.
+    db.record_durability_proof("b" * 64)
+    db.durability_verifier = SimpleNamespace(
+        verify=lambda **kwargs: (
+            kwargs["store_path"] == str(db.path)
+            and kwargs["proof_sha256"] == "b" * 64
+            and kwargs["source_revision"] == os.environ["SZL_SOURCE_REVISION"]
+        )
+    )
     monkeypatch.setattr(official, "STORE", db)
     monkeypatch.setattr(operational, "STORE", db)
     monkeypatch.setattr(frontier, "STORE", db)

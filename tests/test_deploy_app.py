@@ -57,8 +57,38 @@ class VerticalServicesContractTests(unittest.TestCase):
         self.assertEqual(build.status_code, 200)
         self.assertFalse(build.json()["receipt_minted"])
         readiness = self.client.get("/readyz")
-        self.assertEqual(readiness.status_code, 200)
-        self.assertTrue(readiness.json()["ready"])
+        # Session-scoped readiness remains degraded without durable storage or
+        # observations. An anonymous probe is configuration-only, never tenant
+        # production evidence, and must still fail closed on ephemeral storage.
+        self.assertEqual(readiness.status_code, 503)
+        self.assertFalse(readiness.json()["ready"])
+        self.assertFalse(readiness.json()["production_ready"])
+        self.assertTrue(readiness.json()["session_observation_required"])
+        self.assertEqual(
+            readiness.json()["readiness_scope"], "HASHED_CALLER_SESSION"
+        )
+        anonymous = TestClient(self.module.app).get("/readyz")
+        self.assertEqual(anonymous.status_code, 503)
+        self.assertFalse(anonymous.json()["ready"])
+        self.assertFalse(anonymous.json()["production_ready"])
+        self.assertFalse(anonymous.json()["session_observation_required"])
+        self.assertEqual(
+            anonymous.json()["readiness_scope"], "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+        )
+        self.assertTrue(
+            all(
+                item["live_data"]["scope"] == "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+                and item["live_data"]["observations"] is None
+                and item["requirements"]["session_scoped_live_observation"] is None
+                for item in anonymous.json()["verticals"].values()
+            )
+        )
+        self.assertTrue(
+            all(
+                item["live_data"]["scope"] == "HASHED_CALLER_SESSION"
+                for item in readiness.json()["verticals"].values()
+            )
+        )
 
     def test_runtime_source_identity_routes_have_safe_parity(self):
         from szl_verticals.core import (
@@ -207,20 +237,12 @@ class VerticalServicesContractTests(unittest.TestCase):
     def test_sentra_denies_untrusted_and_signs_canonical_receipt(self):
         response = self.client.post(
             "/sentra/v1/evaluate",
-            json={
-                "actor": "agent-7",
-                "action": "delete",
-                "resource": "prod:ledger",
-                "risk_score": 0.2,
-                "authenticated": True,
-                "tier": "operator",
-                "evidence": ["receipt:test"],
-            },
+            json={"action": "delete", "resource": "prod:ledger"},
         )
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["decision"], "DENY")
-        self.assertIn("g8_not_destructive_unattended", body["failed_gates"])
+        self.assertIn("g8_read_only_unattended", body["failed_gates"])
         signature = body.pop("signature")
         body.pop("receipt_id")
         body.pop("signature_alg")
