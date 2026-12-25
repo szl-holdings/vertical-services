@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import html
 import json
+import secrets
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -49,6 +50,8 @@ from szl_verticals.holo3d import HOLO3D_CSS, HOLO3D_JS, HOLO3D_PANEL_HTML
 from szl_verticals.holo_engine import ENGINE_ROUTE, ENGINE_SHA256, load_pinned_engine
 from szl_verticals.terra import terra
 from szl_verticals.vessels import vessels
+
+RUNTIME_INSTANCE_ID = secrets.token_hex(32)
 
 app = FastAPI(
     title="SZL Vertical Services",
@@ -209,6 +212,8 @@ def root_health() -> dict:
         "status": "ok" if source_ready else "source-unavailable",
         "service": "szl-vertical-services",
         "version": VERSION,
+        # Random per-process identity for restart evidence; not a durable ID.
+        "runtime_instance_id": RUNTIME_INSTANCE_ID,
         "engines": list(ENGINES),
         "routes": {engine: f"/{engine}/healthz" for engine in ENGINES},
         "compatibility_routes": {

@@ -118,7 +118,9 @@ def test_backend_verifier_does_not_claim_pass_for_ephemeral_degraded_backend(cap
 def test_workflow_preserves_scoped_observation_as_separate_production_gate():
     workflow = yaml.safe_load((ROOT / ".github/workflows/hf-space.yml").read_text(encoding="utf-8"))
     publish_paths = yaml.safe_load(workflow["jobs"]["publish"]["with"]["smoke-paths"])
-    assert "/readyz" in publish_paths
+    # A fresh exact-source deployment cannot pass readiness until its real
+    # provider restart/restore proof has run in the following job.
+    assert "/readyz" not in publish_paths
     assert all(
         not path.endswith("/readyz") for path in publish_paths if path != "/readyz"
     )
@@ -129,8 +131,12 @@ def test_workflow_preserves_scoped_observation_as_separate_production_gate():
     assert 'assert payload["store"]["durability"] == "EPHEMERAL_FILE"' in smoke
     assert 'assert payload["production_ready"] is False' in smoke
     assert workflow["jobs"]["probe-live-official-sources"]["needs"] == [
-        "resolve-publisher", "publish"
+        "resolve-publisher", "publish", "prove-durability"
     ]
+    proof_job = workflow["jobs"]["prove-durability"]
+    assert proof_job["needs"] == ["publish"]
+    assert "needs.publish.result == 'success'" in proof_job["if"]
+    assert "tools/prove_space_durability.py" in str(proof_job["steps"])
     probe = (ROOT / "tools/probe_live_verticals.py").read_text(encoding="utf-8")
     assert "root_body.get(\"ready\") is not True" in probe
     assert "root_body.get(\"production_ready\") is not True" in probe

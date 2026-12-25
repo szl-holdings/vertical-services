@@ -315,7 +315,9 @@ jobs:
       require-default-branch-tip: true
       restart-space: true
       wait-running: 1200
-      smoke-paths: '["/","/healthz","/readyz","/api/build-info","/api/source","/.well-known/szl-source.json","/api/catalog","/api/verticals","/sentra/healthz","/lyte/healthz","/killinchu/healthz","/vessels/healthz","/finance/healthz","/terra/healthz","/counsel/healthz","/api/verticals/sentra/anatomy","/api/verticals/lyte/formulas","/api/verticals/killinchu/connectors","/api/verticals/finance/anatomy","/api/verticals/terra/anatomy","/api/verticals/counsel/formulas","/api/verticals/terra/published-briefs"]'
+      # /readyz intentionally fails closed until the next job has executed a
+      # real provider restart/restore proof against this exact source.
+      smoke-paths: '["/","/healthz","/api/build-info","/api/source","/.well-known/szl-source.json","/api/catalog","/api/verticals","/sentra/healthz","/lyte/healthz","/killinchu/healthz","/vessels/healthz","/finance/healthz","/terra/healthz","/counsel/healthz","/api/verticals/sentra/anatomy","/api/verticals/lyte/formulas","/api/verticals/killinchu/connectors","/api/verticals/finance/anatomy","/api/verticals/terra/anatomy","/api/verticals/counsel/formulas","/api/verticals/terra/published-briefs"]'
     secrets:
       HF_TOKEN: ${{ secrets.HF_ORG_TOKEN || secrets.HF_ORG_TOKEN1 || secrets.HF_TOKEN || secrets.HF_WRITE_TOKEN }}
 
@@ -360,10 +362,60 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  prove-durability:
+    name: Restart, restore, and verify exact-source durable state
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.publish.result == 'success'
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: hf-write/space/SZLHOLDINGS/vertical-services
+      cancel-in-progress: false
+    env:
+      HF_TOKEN: ${{ secrets.HF_ORG_TOKEN || secrets.HF_ORG_TOKEN1 || secrets.HF_TOKEN || secrets.HF_WRITE_TOKEN }}
+      SZL_DURABILITY_PROOF_SIGNING_KEY: ${{ secrets.SZL_DURABILITY_PROOF_SIGNING_KEY }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout exact published source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require protected main source and configured proof key
+        run: |
+          python tools/resolve_deployable_revision.py --require-ref "$GITHUB_REF" --require-revision "$GITHUB_SHA"
+          test -n "$HF_TOKEN"
+          test -n "$SZL_DURABILITY_PROOF_SIGNING_KEY"
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.14'
+      - name: Install hash-locked provider client
+        run: python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes -r requirements/ci/hf-client.txt
+      - name: Execute provider restart and scoped marker recovery
+        run: >-
+          python tools/prove_space_durability.py
+          --source-revision "$GITHUB_SHA"
+          --output artifacts/durability-proof.json
+      - name: Upload non-secret restart evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vertical-services-durability-${{ github.run_id }}
+          path: artifacts/durability-proof.json
+          if-no-files-found: error
+          retention-days: 90
+
   probe-live-official-sources:
     name: Probe required official sources through deployed runtime
     if: github.event_name != 'pull_request' && needs.resolve-publisher.outputs.mode == 'local'
-    needs: [resolve-publisher, publish]
+    needs: [resolve-publisher, publish, prove-durability]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

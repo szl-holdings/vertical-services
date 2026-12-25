@@ -63,7 +63,15 @@ def vertical_readiness(
         and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
     )
     verify_durability = getattr(STORE, "verify_durability", None)
+    refresh_durability = getattr(STORE, "refresh_durability_proof", None)
     try:
+        if not proof_valid and callable(refresh_durability):
+            refresh_durability()
+            durability_proof = getattr(STORE, "durability_proof_sha256", None)
+            proof_valid = (
+                isinstance(durability_proof, str)
+                and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
+            )
         durability_verified = bool(
             proof_valid
             and verify_durability is not None

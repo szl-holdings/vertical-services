@@ -115,6 +115,20 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
             raise ValueError("durability proof must be a lowercase SHA-256 digest")
         self.durability_proof_sha256 = proof_sha256
 
+    def refresh_durability_proof(self) -> bool:
+        """Verify a newly installed signed receipt before its digest is recorded."""
+        verifier = self.durability_verifier
+        refresh = getattr(verifier, "refresh", None)
+        if not callable(refresh):
+            return False
+        try:
+            return refresh(
+                store_path=str(self.path),
+                source_revision=os.environ.get("SZL_SOURCE_REVISION", "").strip().lower(),
+            ) is True
+        except Exception:
+            return False
+
     def verify_durability(self) -> bool:
         """Return true only after the bound verifier accepts this proof."""
 
@@ -136,10 +150,29 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
         except Exception:
             return False
 
+    def _writable_now(self) -> bool:
+        """Probe a real write transaction, then roll it back without new evidence."""
+        if self.error is not None:
+            return False
+        try:
+            with self._lock, closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS store_write_probes (id INTEGER PRIMARY KEY)"
+                )
+                connection.execute("INSERT INTO store_write_probes DEFAULT VALUES")
+                connection.rollback()
+            return True
+        except (OSError, sqlite3.Error) as exc:
+            self._error_detail = f"{type(exc).__name__}: {exc}"
+            self.error = STORE_UNAVAILABLE
+            return False
+
     def status(self) -> dict[str, Any]:
+        writable = self._writable_now()
         return {
-            "writable": self.error is None,
-            "durability": self.durability if self.error is None else "UNAVAILABLE",
+            "writable": writable,
+            "durability": self.durability if writable else "UNAVAILABLE",
             "configured_path": bool(os.environ.get("SZL_STATE_PATH", "").strip()),
             "persistent_claim_explicit": self.durability == "PERSISTENT_CONFIGURED",
             "error": None if self.error is None else STORE_UNAVAILABLE,
@@ -315,3 +348,8 @@ class ObservationStore(ReplayStoreMixin, BriefStoreMixin):
 
 
 STORE = ObservationStore()
+
+# Optional provider-bound proof; absence or invalidity remains unverified.
+from szl_verticals.durability import configure_store_durability
+
+configure_store_durability(STORE)

@@ -167,7 +167,7 @@ def test_hub_credentials_reach_only_main_jobs_under_the_asset_lock():
     jobs = _workflow_jobs(workflow)
     credentialed = {name: job for name, job in jobs.items() if "secrets." in job}
 
-    assert set(credentialed) == {"resolve-publisher", "publish"}
+    assert set(credentialed) == {"resolve-publisher", "publish", "prove-durability"}
     for name, job in credentialed.items():
         condition = job.split("    if: >-\n", 1)[1].split("\n    needs:", 1)[0]
         assert "github.ref == 'refs/heads/main'" in condition, name
@@ -184,8 +184,11 @@ def test_hub_credentials_reach_only_main_jobs_under_the_asset_lock():
     assert hub_installs == [
         "run: python -m pip install --disable-pip-version-check --no-cache-dir "
         "--require-hashes -r requirements/ci/hf-client.txt"
-    ]
+    ] * 2
     assert "hf-client.txt" in jobs["resolve-publisher"]
+    assert "hf-client.txt" in jobs["prove-durability"]
+    assert "SZL_DURABILITY_PROOF_SIGNING_KEY: ${{ secrets.SZL_DURABILITY_PROOF_SIGNING_KEY }}" in jobs["prove-durability"]
+    assert "secrets.SZL_DURABILITY_PROOF_SIGNING_KEY" not in jobs["test"]
     pinned = re.findall(
         r"(?m)^huggingface_hub==([0-9.]+)$",
         (ROOT / "requirements" / "ci" / "hf-client.in").read_text(encoding="utf-8"),
