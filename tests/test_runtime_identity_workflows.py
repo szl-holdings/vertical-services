@@ -165,7 +165,7 @@ def test_hub_credentials_reach_only_main_jobs_under_the_asset_lock():
         encoding="utf-8"
     )
     jobs = _workflow_jobs(workflow)
-    credentialed = {name: job for name, job in jobs.items() if "secrets." in job}
+    credentialed = {name: job for name, job in jobs.items() if "secrets." in job or "secrets[" in job}
 
     assert set(credentialed) == {"resolve-publisher", "publish", "prove-durability"}
     for name, job in credentialed.items():
