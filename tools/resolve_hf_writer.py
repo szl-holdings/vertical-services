@@ -105,6 +105,11 @@ def resolve_writer(
     }
 
 
+def _api_factory(token: str) -> Any:
+    from huggingface_hub import HfApi
+    return HfApi(token=token)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-revision", required=True)
@@ -119,13 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         print("::error::No explicitly named Hub credential was configured", file=sys.stderr)
         return 2
 
-    from huggingface_hub import HfApi
-
-    api_factory = globals().get("HfApi")
-    if api_factory is None:
-        api_factory = lambda token: HfApi(token=token)  # noqa: E731
     selected, receipt = resolve_writer(
-        api_factory, candidates, source_revision=args.source_revision, dataset=args.check_bucket
+        _api_factory, candidates, source_revision=args.source_revision, dataset=args.check_bucket
     )
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)

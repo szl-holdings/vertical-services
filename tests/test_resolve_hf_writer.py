@@ -68,7 +68,7 @@ def test_selected_credential_only_reaches_protected_github_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     FakeApi.authorized = {"fresh"}
-    monkeypatch.setattr(subject, "HfApi", FakeApi, raising=False)
+    monkeypatch.setattr(subject, "_api_factory", FakeApi)
     monkeypatch.setenv("HF_CANDIDATE_HF_TOKEN", "fresh")
     monkeypatch.setenv("HF_CANDIDATE_HF_ORG_TOKEN", "expired")
     output = tmp_path / "github-env"
