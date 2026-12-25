@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -29,6 +30,9 @@ from szl_verticals.operational import (  # noqa: E402
     formulas_for,
     vertical_readiness,
 )
+from szl_verticals.connector_specs import CONNECTORS  # noqa: E402
+from szl_verticals.official_connectors import _receipt  # noqa: E402
+from szl_verticals.store import ObservationStore  # noqa: E402
 
 SESSION = hashlib.sha256(b"vertical-fabric-contract").hexdigest()
 
@@ -181,4 +185,100 @@ def test_readiness_distinguishes_wiring_from_observation():
     state = vertical_readiness("sentra", SESSION)
     assert state["requirements"]["required_connector_contracts_ready"] is True
     assert state["live_data"]["wired"] is True
+    assert state["live_data"]["scope"] == "HASHED_CALLER_SESSION"
+    assert state["ready"] is False
     assert STORE.status()["writable"] is True
+
+
+def test_readiness_never_exposes_global_counts_without_a_session():
+    state = vertical_readiness("sentra")
+    assert state["live_data"]["scope"] == "NOT_SCOPED_NO_GLOBAL_COUNTS"
+    assert state["live_data"]["observed_in_scope"] is None
+    assert state["live_data"]["observations"] is None
+    assert state["live_data"]["connectors_observed"] is None
+    assert state["ready"] is False
+
+    configuration = vertical_readiness("sentra", configuration_only=True)
+    assert configuration["readiness_mode"] == "CONFIGURATION_ONLY"
+    assert configuration["production_ready"] is False
+    assert configuration["live_data"]["scope"] == "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+    assert configuration["live_data"]["observations"] is None
+
+
+def test_readiness_requires_persistent_store_and_scoped_observation(monkeypatch):
+    status = {
+        "writable": True,
+        "durability": "PERSISTENT_CONFIGURED",
+        "configured_path": True,
+        "persistent_claim_explicit": True,
+        "error": None,
+    }
+    monkeypatch.setattr(STORE, "status", lambda: status)
+    monkeypatch.setattr(STORE, "durability_proof_sha256", "a" * 64)
+    monkeypatch.setattr(STORE, "durability_verifier", None)
+    monkeypatch.setattr(
+        STORE,
+        "counts",
+        lambda **_kwargs: {"observations": 1, "connectors_observed": 1},
+    )
+
+    unverified = vertical_readiness("sentra", SESSION)
+    assert unverified["ready"] is False
+    assert unverified["durability_verification"] == "PROOF_RECORDED_UNVERIFIED"
+
+    monkeypatch.setattr(
+        STORE, "durability_verifier", SimpleNamespace(verify=lambda **_kwargs: False)
+    )
+    rejected = vertical_readiness("sentra", SESSION)
+    assert rejected["ready"] is False
+    assert rejected["durability_verification"] == "PROOF_RECORDED_UNVERIFIED"
+
+    monkeypatch.setattr(
+        STORE,
+        "durability_verifier",
+        SimpleNamespace(
+            verify=lambda **kwargs: (
+                kwargs["store_path"] == str(STORE.path)
+                and kwargs["proof_sha256"] == "a" * 64
+                and kwargs["source_revision"] == os.environ["SZL_SOURCE_REVISION"]
+            )
+        ),
+    )
+    ready = vertical_readiness("sentra", SESSION)
+    assert ready["ready"] is True
+    assert ready["requirements"]["persistent_observation_store"] is True
+    assert ready["requirements"]["durability_proof_recorded"] is True
+    assert ready["requirements"]["session_scoped_live_observation"] is True
+    assert ready["durability_verification"] == "RESTART_RESTORE_VERIFIED_BY_SERVER"
+
+    status["persistent_claim_explicit"] = False
+    status["durability"] = "EPHEMERAL_FILE"
+    degraded = vertical_readiness("sentra", SESSION)
+    assert degraded["ready"] is False
+    assert degraded["requirements"]["persistent_observation_store"] is False
+
+
+def test_counts_exclude_expired_and_withdrawn_rows(tmp_path):
+    clock = {"now": 1_000.0}
+    store = ObservationStore(clock=lambda: clock["now"])
+    receipt = _receipt(
+        spec=CONNECTORS["cisa-kev"],
+        session_scope="scope",
+        query_hash="e" * 64,
+        source_url="https://www.cisa.gov/synthetic",
+        http_status=200,
+        payload_sha256="f" * 64,
+        observed_at=900.0,
+        state="OBSERVED",
+    )
+    store.put(receipt, {"synthetic": True})
+    assert store.counts(vertical="sentra", session_scope="scope")["observations"] == 1
+
+    clock["now"] = receipt["expires_at"] + 1
+    assert store.counts(vertical="sentra", session_scope="scope")["observations"] == 0
+
+    clock["now"] = 1_000.0
+    store.withdraw_payloads(
+        vertical="sentra", session_scope="scope", payload_digests=["f" * 64]
+    )
+    assert store.counts(vertical="sentra", session_scope="scope")["observations"] == 0

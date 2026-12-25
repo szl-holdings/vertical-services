@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 from fastapi.testclient import TestClient
@@ -241,7 +242,20 @@ def test_hatun_abstains_without_evidence_and_never_authorizes():
     assert body["receipt"]["session_token_recorded"] is False
 
 
-def test_hatun_emits_review_only_after_session_evidence_exists():
+def test_hatun_emits_review_only_after_session_evidence_exists(monkeypatch):
+    monkeypatch.setattr(STORE, "durability", "PERSISTENT_CONFIGURED")
+    monkeypatch.setattr(STORE, "durability_proof_sha256", "c" * 64)
+    monkeypatch.setattr(
+        STORE,
+        "durability_verifier",
+        SimpleNamespace(
+            verify=lambda **kwargs: (
+                kwargs["store_path"] == str(STORE.path)
+                and kwargs["proof_sha256"] == "c" * 64
+                and kwargs["source_revision"] == os.environ["SZL_SOURCE_REVISION"]
+            )
+        ),
+    )
     now = time.time()
     receipt = _receipt(
         spec=CONNECTORS["polymarket-markets"], session_scope=SESSION_SCOPE,

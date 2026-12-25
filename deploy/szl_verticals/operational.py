@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from typing import Any
+import re
 import sqlite3
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 from .contract import (
     ALIASES,
@@ -17,7 +19,7 @@ from .contract import (
     formulas_for,
     telemetry_contract_for,
 )
-from .core import RedactedValidationRoute, SessionScope, build_info
+from .core import OptionalSessionScope, RedactedValidationRoute, SessionScope, build_info
 from .briefs import WeeklyBriefRequest
 from .official_connectors import fetch_connector
 from .published_briefs import ArchiveUnavailable, published_brief_summary, published_briefs
@@ -31,7 +33,12 @@ from .lyte import (
 
 operational = APIRouter(prefix="/api/verticals", tags=["operational-fabric"], route_class=RedactedValidationRoute)
 
-def vertical_readiness(vertical: str, session_scope: str | None = None) -> dict[str, Any]:
+def vertical_readiness(
+    vertical: str,
+    session_scope: str | None = None,
+    *,
+    configuration_only: bool = False,
+) -> dict[str, Any]:
     canonical = canonical_vertical(vertical)
     profile = VERTICALS[canonical]
     build = build_info()
@@ -40,43 +47,140 @@ def vertical_readiness(vertical: str, session_scope: str | None = None) -> dict[
     required = [item for item in connectors if item["required"]]
     connector_contract_ready = bool(required) and all(item["state"] == "READY" for item in required)
     signing_ready = True
+    signing_contract = "NOT_IMPLEMENTED"
     if canonical in {"sentra", "killinchu"}:
         from .sentra import SENTRA_KEY_SOURCE
 
         signing_ready = SENTRA_KEY_SOURCE == "env"
-    counts = STORE.counts(vertical=canonical, session_scope=session_scope)
+        signing_contract = "HMAC_SHA256_ONLY_NOT_ED25519"
+    source_ready = (
+        build["build"]["state"] == "OBSERVED"
+        and build["source_binding"]["bindings_agree"] is True
+    )
+    durability_proof = getattr(STORE, "durability_proof_sha256", None)
+    proof_valid = (
+        isinstance(durability_proof, str)
+        and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
+    )
+    verify_durability = getattr(STORE, "verify_durability", None)
+    refresh_durability = getattr(STORE, "refresh_durability_proof", None)
+    assess_durability = getattr(STORE, "durability_assessment", None)
+    try:
+        if callable(assess_durability):
+            durability_verified = assess_durability() is True
+            durability_proof = getattr(STORE, "durability_proof_sha256", None)
+            proof_valid = (
+                isinstance(durability_proof, str)
+                and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
+            )
+        else:
+            if not proof_valid and callable(refresh_durability):
+                refresh_durability()
+                durability_proof = getattr(STORE, "durability_proof_sha256", None)
+                proof_valid = (
+                    isinstance(durability_proof, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", durability_proof) is not None
+                )
+            durability_verified = bool(
+                proof_valid
+                and verify_durability is not None
+                and verify_durability() is True
+            )
+    except Exception:
+        durability_verified = False
+    durable_store = (
+        store["writable"]
+        and store["configured_path"]
+        and store["persistent_claim_explicit"]
+        and durability_verified
+    )
+    if configuration_only:
+        counts: dict[str, int | None] = {
+            "observations": None,
+            "connectors_observed": None,
+        }
+        observed_in_scope: bool | None = None
+        scope_state = "CONFIGURATION_ONLY_NO_GLOBAL_COUNTS"
+    elif session_scope is None:
+        # Never turn an anonymous readiness request into a global tenant query.
+        # Null means UNKNOWN, not zero observations.
+        counts = {
+            "observations": None,
+            "connectors_observed": None,
+        }
+        observed_in_scope = None
+        scope_state = "NOT_SCOPED_NO_GLOBAL_COUNTS"
+    else:
+        counts = STORE.counts(vertical=canonical, session_scope=session_scope)
+        observed_in_scope = counts["observations"] > 0
+        scope_state = "HASHED_CALLER_SESSION"
+    live_observation_ready = observed_in_scope is True
     axes = {
-        "source_binding": 1.0 if build["build"]["state"] == "OBSERVED" else 0.25,
-        "observation_store": 1.0 if store["writable"] else 0.0,
+        "source_binding": 1.0 if source_ready else 0.25,
+        "observation_store": 1.0 if durable_store else 0.0,
         "connector_contract": 1.0 if connector_contract_ready else 0.0,
         "formula_binding": 1.0 if profile["formula_ids"] else 0.0,
-        "live_observation": 1.0 if counts["observations"] else 0.5,
+        "live_observation": (
+            1.0 if live_observation_ready else 0.0 if observed_in_scope is False else 0.25
+        ),
     }
     lambda_score = advisory_lambda(axes)
-    production_ready = (
-        build["build"]["state"] == "OBSERVED"
-        and store["writable"]
+    configuration_ready = (
+        source_ready
+        and durable_store
         and connector_contract_ready
         and signing_ready
+    )
+    production_ready = (
+        False
+        if configuration_only
+        else configuration_ready and live_observation_ready
+    )
+    ready = configuration_ready if configuration_only else production_ready
+    status = (
+        "READY_CONFIG_ONLY"
+        if configuration_only and ready
+        else "READY"
+        if ready
+        else "DEGRADED"
     )
     return {
         "schema": "szl.vertical-readiness/v2",
         "vertical": canonical,
         "product": profile["product"],
-        "ready": production_ready,
-        "status": "READY" if production_ready else "DEGRADED",
+        "ready": ready,
+        "status": status,
+        "readiness_mode": "CONFIGURATION_ONLY" if configuration_only else "SESSION_SCOPED",
+        "production_ready": production_ready,
+        "configuration_ready": configuration_ready,
         "requirements": {
-            "source_bound": build["build"]["state"] == "OBSERVED",
+            "source_bound": source_ready,
             "observation_store_writable": store["writable"],
+            "persistent_observation_store": durable_store,
+            "durability_proof_recorded": durability_verified,
             "required_connector_contracts_ready": connector_contract_ready,
             "persistent_signing_key": signing_ready,
             "formula_registry_bound": bool(profile["formula_ids"]),
+            "session_scoped_live_observation": (
+                None if configuration_only else live_observation_ready
+            ),
+            "live_observation_required": not configuration_only,
         },
         "live_data": {
             "wired": connector_contract_ready,
-            "observed_in_scope": counts["observations"] > 0,
+            "observed_in_scope": observed_in_scope,
+            "scope": scope_state,
             **counts,
         },
+        "durability_verification": (
+            "RESTART_RESTORE_VERIFIED_BY_SERVER"
+            if durability_verified
+            else "PROOF_RECORDED_UNVERIFIED"
+            if proof_valid
+            else "RESTART_RESTORE_NOT_RUN"
+        ),
+        "durability_proof_sha256": durability_proof if proof_valid else None,
+        "receipt_signing": signing_contract,
         "build": build["build"],
         "store": store,
         "connectors": connectors,
@@ -254,8 +358,9 @@ def vertical_connectors(vertical: str) -> dict[str, Any]:
 
 
 @operational.get("/{vertical}/readyz")
-def vertical_ready(vertical: str) -> dict[str, Any]:
-    return vertical_readiness(vertical)
+def vertical_ready(vertical: str, session: OptionalSessionScope) -> JSONResponse:
+    payload = vertical_readiness(vertical, session_scope=session)
+    return JSONResponse(payload, status_code=200 if payload["ready"] else 503)
 
 
 @operational.get("/{vertical}/second-brain")

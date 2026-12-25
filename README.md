@@ -187,7 +187,27 @@ SZL_STATE_DURABILITY=persistent
 ```
 
 That label is a configuration assertion, not an automatic claim that a hosting
-plan supplies durable storage.
+plan supplies durable storage. Verified readiness additionally requires a
+provider restart with a changed process-instance identity, recovery of a random
+caller-scoped marker through the brief API, and a self-contained SQLite snapshot
+retrieved through the private provider bucket. The snapshot and current database
+must both retain the exact hashed scope and marker and pass `integrity_check`.
+
+`tools/prove_space_durability.py` performs that sequence after exact-source
+publication. It uploads a unique immutable post-restart snapshot and the mounted
+snapshot copy, writes an HMAC-SHA256 restart receipt, and requires the server to
+independently validate the receipt, source, mount, bucket, snapshot bytes and
+current ledger. `SZL_DURABILITY_PROOF_SIGNING_KEY` is a write-only HMAC secret;
+it is not an Ed25519 or cross-language receipt claim. The receipt's authenticated
+SHA-256 digest is loaded from the durable receipt on demand, avoiding a second
+environment-injection restart. Normal ledger writes after the proof do not
+invalidate its immutable recovered snapshot. Readiness also executes and rolls
+back a real SQLite write transaction to detect a later read-only mount.
+
+The publication workflow deliberately omits `/readyz` from pre-proof smoke and
+runs this proof before scoped official-source probes. Anonymous `/readyz` is
+configuration-only and never claims production readiness; the scoped probe must
+separately observe every required source before production admission.
 
 ## Live contract
 

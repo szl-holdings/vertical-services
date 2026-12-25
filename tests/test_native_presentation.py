@@ -13,14 +13,14 @@ OWNER = ROOT / "deploy/szl_verticals/presentation.py"
 
 
 def constants():
-    tree = ast.parse(OWNER.read_text())
+    tree = ast.parse(OWNER.read_text(encoding="utf-8"))
     assert all(isinstance(node, (ast.Expr, ast.Assign)) for node in tree.body)
     return {node.targets[0].id: ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)}
 
 
 def test_embedded_native_tokens_and_icon_are_exact():
     values = constants()
-    manifest = json.loads((ROOT / "docs/NATIVE_PRESENTATION.json").read_text())
+    manifest = json.loads((ROOT / "docs/NATIVE_PRESENTATION.json").read_text(encoding="utf-8"))
     assets = {item["name"]: item for item in manifest["assets"]}
     assert hashlib.sha256(values["NATIVE_TOKENS_CSS"].encode()).hexdigest() == assets["kanchay-tokens"]["sha256"]
     images = []
@@ -40,10 +40,10 @@ def test_embedded_native_tokens_and_icon_are_exact():
 
 
 def test_existing_container_copies_the_shared_presentation_owner():
-    dockerfile = (ROOT / "deploy/Dockerfile").read_text()
+    dockerfile = (ROOT / "deploy/Dockerfile").read_text(encoding="utf-8")
     assert "COPY deploy/szl_verticals/" in dockerfile
     for path in ("deploy/app.py", "deploy/szl_verticals/frontier.py", "deploy/szl_verticals/showcase.py"):
-        text = (ROOT / path).read_text()
+        text = (ROOT / path).read_text(encoding="utf-8")
         assert "{NATIVE_ICON_HTML}" in text
         assert "{NATIVE_TOKENS_CSS}" in text
         assert "{NATIVE_INTERFACE_CSS}" in text

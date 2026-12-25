@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -211,9 +212,20 @@ def test_exact_operator_binding_can_make_a_plan_ready_without_invoking_network(
     from szl_verticals.store import ObservationStore
 
     runtime = importlib.import_module("szl_verticals.intelligence")
+    operational = importlib.import_module("szl_verticals.operational")
     monkeypatch.setenv("SZL_STATE_PATH", str(tmp_path / "positive-plan.sqlite3"))
+    monkeypatch.setenv("SZL_STATE_DURABILITY", "persistent")
     ledger = ObservationStore()
+    ledger.record_durability_proof("d" * 64)
+    ledger.durability_verifier = SimpleNamespace(
+        verify=lambda **kwargs: (
+            kwargs["store_path"] == str(ledger.path)
+            and kwargs["proof_sha256"] == "d" * 64
+            and kwargs["source_revision"] == os.environ["SZL_SOURCE_REVISION"]
+        )
+    )
     monkeypatch.setattr(runtime, "STORE", ledger)
+    monkeypatch.setattr(operational, "STORE", ledger)
     spec = next(item for item in CONNECTORS.values() if item.vertical == "finance")
     payload = plan_payload(task="filing-research")
     scope = hashlib.sha256(SESSION_TOKEN.encode("utf-8")).hexdigest()

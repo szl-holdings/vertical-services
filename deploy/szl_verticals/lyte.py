@@ -186,6 +186,7 @@ def telemetry_projection(
         selected.append(public)
         if len(selected) >= limit:
             break
+    labels = {item["truth_label"] for item in selected}
     return {
         "schema": TELEMETRY_SCHEMA,
         "count": len(selected),
@@ -193,8 +194,16 @@ def telemetry_projection(
         "items": selected,
         "filters": {key: value for key, value in active_filters.items() if value is not None},
         "state": "SESSION_ISOLATED_PROCESS_MEMORY",
+        "durability": "SESSION_ISOLATED_PROCESS_MEMORY",
+        "idempotency": "RECEIPT_ID_DEDUPLICATION_WITHIN_RETAINED_WINDOW",
+        "idempotency_scope": "BOUNDED_PROCESS_MEMORY",
+        "reset_aware_counters": "NOT_IMPLEMENTED",
+        "compatible_histogram_pooling": "NOT_IMPLEMENTED",
+        "coverage_denominator": "NOT_PROVEN",
+        "error_burn_contract": "NOT_RUN",
         "receipt_backed": True,
-        "truth_label": "REPORTED" if selected else "UNAVAILABLE",
+        "truth_label": "REPORTED" if labels == {"REPORTED"} else "UNAVAILABLE",
+        "contains_unavailable": "UNAVAILABLE" in labels,
         "source_provenance": "CALLER_REPORTED_NOT_AUTHENTICATED",
         "counts_as_connector_evidence": False,
     }
@@ -264,16 +273,38 @@ def lyte_drift(
     baseline, recent = values[:pivot], values[pivot:]
     baseline_mean = statistics.fmean(baseline)
     recent_mean = statistics.fmean(recent)
-    baseline_stdev = statistics.pstdev(baseline) or 1e-9
+    baseline_stdev = statistics.pstdev(baseline)
+    if baseline_stdev == 0.0:
+        # A zero-variance baseline has no defined z-score.  Do not invent a
+        # tiny deviation or turn that unknown into a drift/no-drift claim.
+        return {
+            "stream": stream,
+            "baseline_n": len(baseline),
+            "recent_n": len(recent),
+            "baseline_mean": baseline_mean,
+            "recent_mean": recent_mean,
+            "baseline_stdev": baseline_stdev,
+            "z_shift": None,
+            "drift_detected": None,
+            "drift_state": "UNKNOWN",
+            "analysis_state": "NOT_RUN",
+            "unavailable_reason": "ZERO_BASELINE_DEVIATION",
+            "truth_label": "UNAVAILABLE",
+        }
     z_shift = (recent_mean - baseline_mean) / baseline_stdev
+    drift_detected = abs(z_shift) > 2.0
     return {
         "stream": stream,
         "baseline_n": len(baseline),
         "recent_n": len(recent),
         "baseline_mean": baseline_mean,
         "recent_mean": recent_mean,
+        "baseline_stdev": baseline_stdev,
         "z_shift": z_shift,
-        "drift_detected": abs(z_shift) > 2.0,
+        "drift_detected": drift_detected,
+        "drift_state": "DETECTED" if drift_detected else "NOT_DETECTED",
+        "analysis_state": "RUN",
+        "unavailable_reason": None,
         "truth_label": "MODELED",
     }
 
