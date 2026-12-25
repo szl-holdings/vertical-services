@@ -21,7 +21,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: szl-holdings/.github/.github/workflows/reusable-workflow-lint.yml@c26bce92867766c154e16a36a30823c9ed38022b
+    uses: szl-holdings/.github/.github/workflows/reusable-workflow-lint.yml@12fd7665c0b925b636efcbecc68c21483d4fa60a
     with:
       fail-on-zizmor-warning: false
 
@@ -287,7 +287,7 @@ jobs:
     concurrency:
       group: hf-write/space/SZLHOLDINGS/vertical-services
       cancel-in-progress: false
-    uses: szl-holdings/.github/.github/workflows/reusable-hf-deploy.yml@7ddbbc5e8a90df78607b770c2119aa2058419b7c
+    uses: szl-holdings/.github/.github/workflows/reusable-hf-deploy.yml@12fd7665c0b925b636efcbecc68c21483d4fa60a
     with:
       hf-repo: SZLHOLDINGS/vertical-services
       ref: ${{ github.sha }}
