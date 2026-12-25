@@ -94,6 +94,11 @@ def wait_health(
     raise TimeoutError("exact-source runtime did not become healthy before timeout")
 
 
+def stage(name: str) -> None:
+    """Report a fixed public milestone; never include runtime payload data."""
+    print(f"Durability proof stage: {name}", flush=True)
+
+
 def provider_volume(api: Any) -> dict[str, Any]:
     info = api.space_info(SPACE, expand=["private", "runtime", "sha", "sdk"])
     runtime = info.runtime
@@ -157,8 +162,10 @@ def upload_private(api: Any, source: Path, remote: str) -> None:
 
 
 def prove(api: Any, revision: str, output: Path) -> dict[str, Any]:
+    stage("verify_mount_and_runtime")
     provider_volume(api)
     before = exact_health(revision)
+    stage("create_scoped_marker")
     session = secrets.token_urlsafe(48)
     monday = date.today() - timedelta(days=date.today().weekday())
     brief = {
@@ -186,14 +193,17 @@ def prove(api: Any, revision: str, output: Path) -> dict[str, Any]:
     # receipt pointer is replaced after the new restart evidence is complete.
     if any(getattr(item, "path", None) == remote for item in api.list_bucket_tree(BUCKET, recursive=True)):
         raise RuntimeError("refusing to overwrite an existing immutable proof snapshot")
+    stage("restart_provider_and_wait_for_new_process")
     api.restart_space(SPACE)
     after = wait_health(revision, changed_from=before["runtime_instance_id"])
     provider_volume(api)
     if after["runtime_instance_id"] == before["runtime_instance_id"]:
         raise RuntimeError("provider returned without a new application process")
+    stage("recover_scoped_marker")
     recovered = get_json("/api/verticals/terra/briefs?limit=25", session=session)
     if sum(item.get("content_sha256") == marker for item in recovered.get("items", [])) != 1:
         raise RuntimeError("scoped marker was not recovered exactly once after restart")
+    stage("download_and_normalize_snapshot")
     with tempfile.TemporaryDirectory(prefix="szl-durability-") as temporary:
         root = Path(temporary)
         downloaded = download_snapshot(api, remote=STORE_PATH.removeprefix(MOUNT + "/"), local_dir=root)
@@ -239,6 +249,7 @@ def prove(api: Any, revision: str, output: Path) -> dict[str, Any]:
         proof_file = root / "proof-upload" / "durability-proof.json"
         proof_file.parent.mkdir()
         proof_file.write_text(json.dumps(receipt, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        stage("upload_signed_receipt")
         upload_private(api, proof_file, "durability-proof.json")
     if exact_health(revision)["runtime_instance_id"] != after["runtime_instance_id"]:
         raise RuntimeError("runtime changed while proof was being assembled")
@@ -250,6 +261,7 @@ def prove(api: Any, revision: str, output: Path) -> dict[str, Any]:
     # pointer; no late environment-variable update is needed.
     # Readiness now refreshes the signed digest from the durable receipt. Do
     # not depend on a second asynchronous environment-injection restart.
+    stage("wait_for_server_verification")
     deadline = time.monotonic() + 120
     anonymous: dict[str, Any] = {}
     while time.monotonic() < deadline:
@@ -320,7 +332,8 @@ def main() -> int:
     except Exception as exc:
         # Provider exception bodies can contain request material. Keep logs to
         # the exception class and our own non-secret error strings.
-        print(f"Durability proof failed: {type(exc).__name__}", file=sys.stderr)
+        detail = str(exc) if isinstance(exc, (RuntimeError, TimeoutError, ValueError)) else ""
+        print(f"Durability proof failed: {type(exc).__name__}: {detail}", file=sys.stderr)
         return 1
 
 
