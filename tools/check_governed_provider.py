@@ -20,14 +20,16 @@ MAX_BYTES = 512 * 1024
 
 
 def _read(client, url):
-    for attempt in range(2):
+    retried = False
+    while True:
         with client.stream("GET", url, follow_redirects=False, timeout=6,
                            headers={"Accept-Encoding": "identity"}) as response:
-            retry = (attempt == 0 and response.status_code in (502, 503, 504)
+            retry = (not retried and response.status_code in (502, 503, 504)
                      and "retry-after" not in response.headers)
             if not retry:
                 response.raise_for_status()
-                if response.status_code != 200:
+                if (response.status_code != 200
+                        or response.headers.get("content-encoding", "identity").lower() != "identity"):
                     raise ValueError
                 body = bytearray()
                 for block in response.iter_bytes():
@@ -38,6 +40,7 @@ def _read(client, url):
                 if not isinstance(value, dict) or not value:
                     raise ValueError
                 return value
+        retried = True
         time.sleep(1)
 
 

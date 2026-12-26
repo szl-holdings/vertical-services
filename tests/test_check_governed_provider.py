@@ -104,11 +104,13 @@ def test_transient_recovery(payloads, monkeypatch):
     assert sleeps == [1]
 
 
-@pytest.mark.parametrize("failure", ["timeout", "too_large", "retry_after"])
+@pytest.mark.parametrize("failure", ["timeout", "too_large", "retry_after", "encoded"])
 def test_bounded_failures(failure, monkeypatch):
     def handler(request):
         if failure == "timeout":
             raise httpx.ReadTimeout("private detail")
+        if failure == "encoded":
+            return httpx.Response(200, headers={"Content-Encoding": "unexpected"}, json={"x": 1})
         if failure == "retry_after":
             return httpx.Response(503, headers={"Retry-After": "60"})
         return httpx.Response(200, content=b" " * check.MAX_BYTES + b'{"x":1}')
