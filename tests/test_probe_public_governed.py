@@ -82,3 +82,56 @@ def test_withheld_witness_records_only_the_public_rate_limit(monkeypatch, tmp_pa
     assert receipt["http_status"] == status and receipt["path"] == path
     assert receipt.get("provider_http_status") == (429 if recorded else None)
     assert "do-not-log" not in output.read_text() and "unclassified failure" not in output.read_text()
+
+
+@pytest.mark.parametrize("outcomes,expected_sleeps,exit_code", [
+    (["busy", "ok"], [45], 0),
+    (["busy", "busy", "busy"], [45, 45], 1),
+    (["busy", "invalid"], [45], 1),
+    (["other"], [], 1),
+    (["timeout"], [], 1),
+    (["invalid"], [], 1),
+    (["ok"], [], 0),
+])
+def test_release_capacity_retry_is_bounded_and_isolated(
+    monkeypatch, tmp_path, outcomes, expected_sleeps, exit_code
+):
+    from tools import probe_public_governed_khipu as probe
+
+    tokens, sleeps = [], []
+    output = tmp_path / "receipt.json"
+    monkeypatch.setattr(sys, "argv", ["probe", "--retry-busy", "--expected-revision",
+                                     "a" * 40, "--output", str(output)])
+    monkeypatch.setattr(probe.time, "sleep", sleeps.append)
+
+    def attempt(client, report):
+        assert "plan" not in report
+        assert "error_class" not in report
+        result = outcomes[len(tokens)]
+        tokens.append(client.headers["X-SZL-Session"])
+        report["plan"] = {"attempt": len(tokens)}
+        if result == "ok":
+            report["state"] = "VERIFIED_LIVE_PROTOCOL_ONLY"
+            return
+        if result == "invalid":
+            raise RuntimeError("receipt mismatch")
+        if result == "timeout":
+            raise httpx.ReadTimeout("uncertain dispatch")
+        path = "/api/verticals/lyte/intelligence/invoke"
+        request = client.build_request("POST", path)
+        code = 429 if result == "busy" else 503
+        httpx.Response(502, json={"detail": f"model provider returned HTTP {code}"},
+                       request=request).raise_for_status()
+
+    monkeypatch.setattr(probe, "observe", attempt)
+    assert probe.main() == exit_code
+    raw = output.read_text()
+    receipt = json.loads(raw)
+    assert len(tokens) == len(set(tokens)) == len(outcomes)
+    assert not any(token in raw for token in tokens)
+    assert sleeps == expected_sleeps
+    assert receipt["plan"]["attempt"] == len(outcomes)
+    assert [r["wait_seconds"] for r in receipt.get("capacity_retries", [])] == expected_sleeps
+    assert all(r["provider_http_status"] == 429 for r in receipt.get("capacity_retries", []))
+    assert ("provider_http_status" in receipt) == (outcomes[-1] == "busy")
+    assert (receipt["state"] == "VERIFIED_LIVE_PROTOCOL_ONLY") == (exit_code == 0)
