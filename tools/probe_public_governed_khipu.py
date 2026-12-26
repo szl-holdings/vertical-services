@@ -126,12 +126,7 @@ def reports_provider_rate_limit(exc: httpx.HTTPStatusError) -> bool:
         return False
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", default="https://szlholdings-vertical-services.hf.space")
-    parser.add_argument("--expected-revision", required=True)
-    parser.add_argument("--output", default="artifacts/public-governed-khipu-probe.json")
-    args = parser.parse_args()
+def witness_once(args):
     report = {"schema": "szl.public-governed-khipu-live-probe/v1", "observed_at": time.time(),
               "source_revision": args.expected_revision, "state": "WITHHELD_OR_UNAVAILABLE",
               "session_token_recorded": False, "effectors_enabled": False,
@@ -152,6 +147,29 @@ def main():
                 report["provider_http_status"] = 429
         elif isinstance(exc, RuntimeError):
             report["error"] = str(exc)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base-url", default="https://szlholdings-vertical-services.hf.space")
+    parser.add_argument("--expected-revision", required=True)
+    parser.add_argument("--output", default="artifacts/public-governed-khipu-probe.json")
+    parser.add_argument("--retry-busy", action="store_true",
+                        help="Retry only explicit pre-generation provider contention, twice at most")
+    args = parser.parse_args()
+    # The lab declines a busy request before generation. Only the release
+    # workflow opts in. Rebuild the session, observations and plan on retry.
+    report = witness_once(args)
+    retries = []
+    while (args.retry_busy and len(retries) < 2
+           and report.get("provider_http_status") == 429):
+        retries.append({"http_status": report["http_status"], "provider_http_status": 429,
+                        "observed_at": time.time(), "wait_seconds": 45})
+        time.sleep(45)
+        report = witness_once(args)
+    if retries:
+        report["capacity_retries"] = retries
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

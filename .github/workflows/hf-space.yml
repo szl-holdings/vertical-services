@@ -450,7 +450,7 @@ jobs:
           retention-days: 30
       - name: Witness the pinned public governed proposal protocol
         run: |
-          python tools/probe_public_governed_khipu.py \
+          python tools/probe_public_governed_khipu.py --retry-busy \
             --expected-revision "$GITHUB_SHA" \
             --output artifacts/public-governed-khipu-probe.json
       - name: Upload governed protocol consistency receipt
