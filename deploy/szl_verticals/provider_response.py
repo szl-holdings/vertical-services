@@ -1,6 +1,7 @@
 """Bound untrusted model replies before decoding or returning generated text."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -41,7 +42,53 @@ def _finite_float(text: str) -> float:
     return value
 
 
-async def read_provider_json(response: httpx.Response) -> dict[str, Any] | list[Any]:
+_DIAGNOSTIC_STAGES = frozenset({"contract", "governed_health", "inference"})
+_RETRY_AFTER = re.compile(r"[0-9]{1,4}")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+MAX_DIAGNOSTIC_RETRY_SECONDS = 3600
+
+
+def _failure_headers(response: httpx.Response, stage: str) -> dict[str, str]:
+    """Project controlled metadata only; never copy a provider header value."""
+    headers = {"X-SZL-Provider-Stage": stage}
+    if 100 <= response.status_code <= 599:
+        headers["X-SZL-Provider-HTTP-Status"] = str(response.status_code)
+    retry_values = response.headers.get_list("retry-after")
+    if retry_values:
+        retry = retry_values[0].strip(" \t")
+        if (len(retry_values) == 1 and _RETRY_AFTER.fullmatch(retry) is not None
+                and int(retry) <= MAX_DIAGNOSTIC_RETRY_SECONDS):
+            # Normalize an accepted delay. Never shorten a requested wait.
+            headers["Retry-After"] = str(int(retry))
+        else:
+            # Presence matters: an unsupported value must not become a missing
+            # header and silently enable a caller's shorter fallback delay.
+            headers["X-SZL-Provider-Retry-After-State"] = "unusable"
+    request_id = response.headers.get("x-request-id", "").strip(" \t")
+    if _REQUEST_ID.fullmatch(request_id) is not None:
+        headers["X-SZL-Provider-Request-Id-SHA256"] = hashlib.sha256(
+            request_id.encode("ascii")).hexdigest()
+    return headers
+
+
+async def read_provider_json(
+    response: httpx.Response, *, diagnostic_stage: str | None = None,
+) -> dict[str, Any] | list[Any]:
+    """Preserve failure behavior and optionally identify a fixed public stage."""
+    if diagnostic_stage is not None and diagnostic_stage not in _DIAGNOSTIC_STAGES:
+        raise ValueError("unsupported provider diagnostic stage")
+    try:
+        return await _read_provider_json(response)
+    except HTTPException as exc:
+        if diagnostic_stage is None:
+            raise
+        raise HTTPException(
+            exc.status_code, exc.detail,
+            headers={**(exc.headers or {}), **_failure_headers(response, diagnostic_stage)},
+        ) from None
+
+
+async def _read_provider_json(response: httpx.Response) -> dict[str, Any] | list[Any]:
     """Stream at most the byte budget, then reject ambiguous or deep JSON.
 
     The caller requests identity encoding. Refusing other encodings before a

@@ -798,9 +798,13 @@ async def _invoke_provider(
             identity = None
             if public_module is public_governed_khipu:
                 observed_identity = []
-                for url in (public_governed_khipu.CONTRACT_URL, public_governed_khipu.HEALTH_URL):
+                for stage, url in (
+                    ("contract", public_governed_khipu.CONTRACT_URL),
+                    ("governed_health", public_governed_khipu.HEALTH_URL),
+                ):
                     async with client.stream("GET", url, headers=headers) as response:
-                        observed_identity.append(await read_provider_json(response))
+                        observed_identity.append(await read_provider_json(
+                            response, diagnostic_stage=stage))
                 identity = public_governed_khipu.verify_identity(*observed_identity)
             # Recheck immediately before POST, including any time spent reading
             # the governed provider's fixed public identity endpoints.
@@ -814,7 +818,10 @@ async def _invoke_provider(
                 binding["endpoint"], headers=headers, json=provider_payload
             ) as response:
                 provider_status = response.status_code
-                payload = await read_provider_json(response)
+                if public_module is public_governed_khipu:
+                    payload = await read_provider_json(response, diagnostic_stage="inference")
+                else:
+                    payload = await read_provider_json(response)
     except TimeoutError:
         raise HTTPException(502, "model provider response deadline exceeded") from None
     except httpx.HTTPError as exc:
