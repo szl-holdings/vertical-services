@@ -1,4 +1,4 @@
-"""Time admission for Killinchu replay, Terra coverage and Finance authorization.
+"""Time admission for Killinchu replay, Terra coverage, Lyte profiling and Finance.
 
 Every observation timestamp must carry a UTC offset and may be at most
 ``ALLOWED_FUTURE_SKEW_SECONDS`` ahead of the injected clock. A later timestamp
@@ -33,6 +33,11 @@ def trust_all(entity_id, source_id, events, snapshot):
     return True
 
 
+def accept_claim(claim):
+    """Test-only stand-in for an owner-approved claim verifier."""
+    return True
+
+
 def killinchu(event_time, *, now=NOW, **kwargs):
     return fc.replay_identity_lifecycle(
         prior_event_ids=[],
@@ -63,6 +68,7 @@ def terra(observed_at, *, now=NOW, freshness_seconds=3600):
         record_count=10,
         expected_scope="NYC PLUTO 2026 Q4",
         now=now,
+        verifier=accept_claim,
     )
 
 
@@ -78,10 +84,26 @@ def finance(observed_at, *, now=NOW, freshness_seconds=3600):
         freshness_seconds=freshness_seconds,
         approval_id="approval-1",
         now=now,
+        verifier=accept_claim,
     )
 
 
-CONTRACTS = {"killinchu": killinchu, "terra": terra, "finance": finance}
+def lyte(captured_at, *, now=NOW):
+    return fc.profiling_evidence(
+        worker_id="lyte-worker",
+        deployed_revision="worker@42",
+        captured_at=captured_at,
+        duration_seconds=30,
+        traffic_observed=True,
+        source_map_state="AVAILABLE",
+        cpu_profile_sha256="a" * 64,
+        heap_profile_sha256="a" * 64,
+        now=now,
+        verifier=accept_claim,
+    )
+
+
+CONTRACTS = {"killinchu": killinchu, "terra": terra, "finance": finance, "lyte": lyte}
 
 
 def test_allowed_future_skew_is_an_explicit_pinned_constant():
@@ -293,10 +315,19 @@ def _killinchu_body(event_time):
     }
 
 
+def _lyte_body(captured_at):
+    return {
+        "worker_id": "lyte-worker", "deployed_revision": "worker@42", "captured_at": captured_at,
+        "duration_seconds": 30, "traffic_observed": True, "source_map_state": "AVAILABLE",
+        "cpu_profile_sha256": "a" * 64, "heap_profile_sha256": "a" * 64,
+    }
+
+
 ROUTES = {
     "killinchu": ("/killinchu/v1/identity/replay", _killinchu_body),
     "terra": ("/terra/v1/coverage/evaluate", _terra_body),
     "finance": ("/finance/v1/adapter/authorize", _finance_body),
+    "lyte": ("/lyte/v1/profiling/evidence", _lyte_body),
 }
 
 

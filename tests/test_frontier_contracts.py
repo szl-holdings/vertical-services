@@ -91,6 +91,7 @@ def test_terra_coverage_is_scoped_and_stale_data_is_unavailable():
         freshness_seconds=3600,
         record_count=10,
         expected_scope="NYC PLUTO 2026 Q4",
+        verifier=lambda claim: True,
         now=datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc),
     )
     assert fresh["coverage_state"] == "BOUND"

@@ -36,6 +36,7 @@ def test_complete_profile_is_bound_to_revision_and_capture_window():
         source_map_state="AVAILABLE",
         cpu_profile_sha256=DIGEST,
         heap_profile_sha256=DIGEST,
+        verifier=lambda claim: True,
     )
     assert result["evidence_state"] == "OBSERVED"
     assert result["scope"] == "REVISION_BOUND"

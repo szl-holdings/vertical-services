@@ -11,6 +11,16 @@ These routes accept caller-provided, already-authorized observations. They do no
 - POST /lyte/v1/profiling/evidence binds CPU and heap profiles to an exact worker revision, capture window, traffic precondition, and source-map state; it never represents a profile as historical replay.
 - POST /finance/v1/adapter/authorize returns a read-only authorization receipt with actor, tenant, scopes, freshness, source revision, and an audit hash. Writes always deny and missing human approval remains review-required.
 
+## Caller claims
+
+Terra, Lyte and Finance inputs are caller claims. Each route takes a server-side verifier through dependency injection (`coverage_verifier`, `profiling_verifier`, `finance_approval_verifier`), and none is configured by default. Until an owner-approved verifier is wired:
+
+- Terra returns `coverage_state: UNVERIFIED` with `REPORTED`, not `BOUND` with `MEASURED`.
+- Lyte returns `evidence_state: UNVERIFIED` with `REPORTED` and `ready_for_analysis: false`.
+- Finance returns `REVIEW_REQUIRED`; it does not return `ALLOW_READ`. An approval id is not an approval. Every scope and field must be one explicit name (letters, digits, `_`, `.`, `-`); wildcards, blanks and an empty field list are denied. A name such as `all` is only a name here, and a verifier must decide what it covers.
+
+A verifier that raises or returns anything other than `True` has verified nothing.
+
 ## Identity replay state
 
 - Designation state and deduplication are scoped to `(entity_id, source_id)`. A removal for one entity or source never clears another's designation.
@@ -23,7 +33,7 @@ These routes accept caller-provided, already-authorized observations. They do no
 
 ## Time admission
 
-Killinchu replay, Terra coverage, and Finance authorization admit observation timestamps against an injected server clock (`contract_clock`):
+Killinchu replay, Terra coverage, Lyte profiling, and Finance authorization admit observation timestamps against an injected server clock (`contract_clock`):
 
 - A timestamp must be ISO-8601 with an explicit UTC offset; timezone-naive or invalid timestamps are rejected with HTTP 422.
 - A timestamp may be at most `ALLOWED_FUTURE_SKEW_SECONDS` (300) ahead of the clock. Exactly at the boundary is admitted; anything later is rejected with HTTP 422 and is never clamped to fresh.

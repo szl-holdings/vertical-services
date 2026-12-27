@@ -7,6 +7,7 @@ trading, legal, or cyber-effecting authority.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -34,9 +35,46 @@ DESIGNATION_SNAPSHOT_SCHEMA = "szl.killinchu-designation-snapshot/v1"
 HistoryVerifier = Callable[[str, str, tuple["IdentityEvent", ...], "dict[str, Any] | None"], bool]
 
 
+# Decides whether server-held evidence supports a caller's claim. It receives the
+# claim fields the contract would otherwise echo and must return exactly True.
+ClaimVerifier = Callable[[dict[str, Any]], bool]
+
+
 def contract_clock() -> datetime:
     """Server clock for time admission; routes depend on it so it can be injected."""
     return datetime.now(timezone.utc)
+
+
+def coverage_verifier() -> ClaimVerifier | None:
+    """No verifier is configured: caller-supplied coverage is only reported."""
+    return None
+
+
+def profiling_verifier() -> ClaimVerifier | None:
+    """No verifier is configured: caller-supplied profiles are only reported."""
+    return None
+
+
+def finance_approval_verifier() -> ClaimVerifier | None:
+    """No verifier is configured: an approval id alone never releases data.
+
+    An owner-approved verifier must authenticate the actor and tenant and match
+    the approval to the exact scopes, fields, query and source revision.
+    """
+    return None
+
+
+# One plain dotted name, so a wildcard, blank or list is never read as a grant.
+_GRANT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def _claim_verified(verifier: ClaimVerifier | None, claim: dict[str, Any]) -> bool:
+    if verifier is None:
+        return False
+    try:
+        return verifier(claim) is True
+    except Exception:  # noqa: BLE001 - a verifier that fails has verified nothing
+        return False
 
 
 def identity_history_verifier() -> HistoryVerifier | None:
@@ -135,7 +173,10 @@ def _parse_aware_time(value: Any, field: str) -> datetime:
         raise ValueError(f"{field} must be an ISO-8601 timestamp") from None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field} must include a UTC offset")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError(f"{field} is outside the supported range") from None
 
 
 def _current_time(now: datetime | None) -> datetime:
@@ -530,12 +571,15 @@ def evaluate_coverage(
     state: str = "OBSERVED",
     conflict_count: int = 0,
     now: datetime | None = None,
+    verifier: ClaimVerifier | None = None,
 ) -> dict[str, Any]:
     """Return freshness and scope metadata without claiming universal coverage.
 
     ``observed_at`` must carry a UTC offset and may be at most
     ``ALLOWED_FUTURE_SKEW_SECONDS`` ahead of ``now``; a later observation is
     rejected rather than clamped to fresh. Admitted future skew is reported.
+    Coverage is BOUND only when ``verifier`` accepts the claim; a consistent but
+    unverified claim is UNVERIFIED and REPORTED.
     """
     if state not in {"OBSERVED", "UNAVAILABLE", "STALE", "NOT_ATTEMPTED"}:
         raise ValueError(f"invalid source state: {state}")
@@ -548,12 +592,31 @@ def evaluate_coverage(
         freshness_state = "FRESH"
     else:
         freshness_state = "STALE"
-    bound = (
+    consistent = (
         freshness_state == "FRESH"
         and bool(expected_scope.strip())
         and record_count > 0
         and conflict_count == 0
     )
+    bound = consistent and _claim_verified(
+        verifier,
+        {
+            "source_id": source_id,
+            "jurisdiction": jurisdiction,
+            "observed_at": observed.isoformat(),
+            "freshness_seconds": freshness_seconds,
+            "record_count": record_count,
+            "expected_scope": expected_scope,
+        },
+    )
+    if bound:
+        coverage_state, truth_label, reason = "BOUND", "MEASURED", None
+    elif consistent:
+        coverage_state, truth_label = "UNVERIFIED", "REPORTED"
+        reason = "caller-reported coverage has not been verified against a source"
+    else:
+        coverage_state = truth_label = "UNAVAILABLE"
+        reason = "source is stale, unavailable, empty, or has unresolved conflicts"
     return {
         "schema": "szl.terra-coverage-contract/v1",
         "source_id": source_id,
@@ -565,15 +628,11 @@ def evaluate_coverage(
         "record_count": record_count,
         "expected_scope": expected_scope,
         "conflict_count": conflict_count,
-        "coverage_state": "BOUND" if bound else "UNAVAILABLE",
+        "coverage_state": coverage_state,
         "coverage_claim": "SCOPED_EVIDENCE_ONLY",
         **_time_admission_fields(future_skew),
-        "truth_label": "MEASURED" if bound else "UNAVAILABLE",
-        "unavailable_reason": (
-            None
-            if bound
-            else "source is stale, unavailable, empty, or has unresolved conflicts"
-        ),
+        "truth_label": truth_label,
+        "unavailable_reason": reason,
     }
 
 
@@ -601,6 +660,7 @@ def identity_replay(
 def terra_coverage(
     request: CoverageRequest,
     now: Annotated[datetime, Depends(contract_clock)],
+    verifier: Annotated[ClaimVerifier | None, Depends(coverage_verifier)],
 ) -> dict[str, Any]:
     try:
         return evaluate_coverage(
@@ -613,6 +673,7 @@ def terra_coverage(
             state=request.state,
             conflict_count=request.conflict_count,
             now=now,
+            verifier=verifier,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -683,13 +744,23 @@ def profiling_evidence(
     state: str = "OBSERVED",
     cpu_profile_sha256: str | None = None,
     heap_profile_sha256: str | None = None,
+    now: datetime | None = None,
+    verifier: ClaimVerifier | None = None,
 ) -> dict[str, Any]:
-    """Bind CPU/heap profiling to a live revision and traffic window."""
+    """Bind CPU/heap profiling to a live revision and traffic window.
+
+    Digests and a revision string supplied by the caller are a claim. The
+    profile is OBSERVED only when ``verifier`` accepts it against stored
+    profiles and the deployed revision. ``captured_at`` follows the same
+    future-skew rule as the other contracts.
+    """
     if not worker_id or not deployed_revision or deployed_revision == "UNAVAILABLE":
         raise ValueError("worker and exact deployed revision are required")
     if duration_seconds < 1:
         raise ValueError("profiling duration must be positive")
-    _parse_time(captured_at)
+    captured, future_skew = _admit_time(
+        captured_at, now=_current_time(now), field="captured_at"
+    )
     if state not in {"OBSERVED", "UNAVAILABLE", "STALE", "NOT_ATTEMPTED"}:
         raise ValueError(f"invalid profiling state: {state}")
     if source_map_state not in {"AVAILABLE", "UNAVAILABLE", "NOT_ATTEMPTED"}:
@@ -703,6 +774,20 @@ def profiling_evidence(
         evidence_state = "BLOCKED_SOURCE_MAP"
     elif not complete:
         evidence_state = "INCOMPLETE"
+    elif not _claim_verified(
+        verifier,
+        {
+            "worker_id": worker_id,
+            "deployed_revision": deployed_revision,
+            "captured_at": captured.isoformat(),
+            "duration_seconds": duration_seconds,
+            "traffic_observed": traffic_observed,
+            "source_map_state": source_map_state,
+            "cpu_profile_sha256": cpu_profile_sha256,
+            "heap_profile_sha256": heap_profile_sha256,
+        },
+    ):
+        evidence_state = "UNVERIFIED"
     else:
         evidence_state = "OBSERVED"
     ready = evidence_state == "OBSERVED"
@@ -710,17 +795,24 @@ def profiling_evidence(
         "schema": "szl.lyte-profiling-evidence/v1",
         "worker_id": worker_id,
         "deployed_revision": deployed_revision,
-        "captured_at": _parse_time(captured_at).isoformat(),
+        "captured_at": captured.isoformat(),
         "duration_seconds": duration_seconds,
         "traffic_observed": traffic_observed,
         "source_map_state": source_map_state,
         "cpu_profile_sha256": cpu_profile_sha256,
         "heap_profile_sha256": heap_profile_sha256,
         "evidence_state": evidence_state,
-        "scope": "REVISION_BOUND",
+        "scope": "REVISION_BOUND" if ready else "REVISION_CLAIMED",
         "historical_replay_claimed": False,
         "ready_for_analysis": ready,
-        "truth_label": "MEASURED" if ready else "UNAVAILABLE",
+        **_time_admission_fields(future_skew),
+        "truth_label": (
+            "MEASURED"
+            if ready
+            else "REPORTED"
+            if evidence_state == "UNVERIFIED"
+            else "UNAVAILABLE"
+        ),
         "unavailable_reason": None if ready else evidence_state,
     }
 
@@ -738,12 +830,14 @@ def authorize_finance_read(
     approval_id: str | None = None,
     write_requested: bool = False,
     now: datetime | None = None,
+    verifier: ClaimVerifier | None = None,
 ) -> dict[str, Any]:
     """Authorize only fresh, scoped, read-only finance queries.
 
     ``observed_at`` must carry a UTC offset and may be at most
     ``ALLOWED_FUTURE_SKEW_SECONDS`` ahead of ``now``; a later observation is
-    rejected rather than treated as fresh.
+    rejected rather than treated as fresh. Actor, tenant and approval are caller
+    claims: ALLOW_READ requires ``verifier`` to accept them for this exact read.
     """
     if not actor_id or not tenant_id or not query or not source_revision:
         raise ValueError("actor, tenant, query, and source revision are required")
@@ -753,7 +847,15 @@ def authorize_finance_read(
     observed, future_skew = _admit_time(observed_at, now=current, field="observed_at")
     age_seconds = max(0, int((current - observed).total_seconds()))
     freshness_state = "FRESH" if age_seconds <= freshness_seconds else "STALE"
-    read_scopes = bool(scopes) and all(scope.startswith("read:") for scope in scopes)
+    read_scopes = bool(scopes) and all(
+        scope.startswith("read:") and scope != "read:" for scope in scopes
+    )
+    named = (
+        bool(field_scopes)
+        and all(_GRANT_NAME.fullmatch(field) for field in field_scopes)
+        and all(_GRANT_NAME.fullmatch(scope.removeprefix("read:")) for scope in scopes)
+    )
+    approval_verified = False
     writes_allowed = False
     if write_requested:
         decision = "DENY_WRITE"
@@ -761,6 +863,9 @@ def authorize_finance_read(
     elif not read_scopes:
         decision = "DENY_SCOPE"
         reason = "every scope must be explicitly read-scoped"
+    elif not named:
+        decision = "DENY_SCOPE"
+        reason = "every scope and field must be one explicit name, without wildcards"
     elif source_revision == "UNAVAILABLE":
         decision = "REVIEW_REQUIRED"
         reason = "source revision is unavailable"
@@ -770,6 +875,24 @@ def authorize_finance_read(
     elif not approval_id:
         decision = "REVIEW_REQUIRED"
         reason = "human approval receipt is required before data release"
+    elif not (
+        approval_verified := _claim_verified(
+            verifier,
+            {
+                "actor_id": actor_id,
+                "tenant_id": tenant_id,
+                "scopes": sorted(scopes),
+                "field_scopes": sorted(field_scopes),
+                "query": query,
+                "source_revision": source_revision,
+                "observed_at": observed.isoformat(),
+                "freshness_seconds": freshness_seconds,
+                "approval_id": approval_id,
+            },
+        )
+    ):
+        decision = "REVIEW_REQUIRED"
+        reason = "actor, tenant and approval have not been verified by the server"
     else:
         decision = "ALLOW_READ"
         reason = None
@@ -801,15 +924,20 @@ def authorize_finance_read(
         "decision": decision,
         "reason": reason,
         "approval_id": approval_id,
+        "approval_verified": approval_verified,
         "human_approval_required": True,
         "writes_enabled": writes_allowed,
         "audit_receipt_sha256": sha256_payload(audit_material),
-        "truth_label": "MEASURED",
+        "truth_label": "MEASURED" if approval_verified else "REPORTED",
     }
 
 
 @frontier_contracts.post("/lyte/v1/profiling/evidence")
-def lyte_profiling(request: ProfilingEvidenceRequest) -> dict[str, Any]:
+def lyte_profiling(
+    request: ProfilingEvidenceRequest,
+    now: Annotated[datetime, Depends(contract_clock)],
+    verifier: Annotated[ClaimVerifier | None, Depends(profiling_verifier)],
+) -> dict[str, Any]:
     try:
         return profiling_evidence(
             worker_id=request.worker_id,
@@ -821,6 +949,8 @@ def lyte_profiling(request: ProfilingEvidenceRequest) -> dict[str, Any]:
             state=request.state,
             cpu_profile_sha256=request.cpu_profile_sha256,
             heap_profile_sha256=request.heap_profile_sha256,
+            now=now,
+            verifier=verifier,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -830,6 +960,7 @@ def lyte_profiling(request: ProfilingEvidenceRequest) -> dict[str, Any]:
 def finance_adapter(
     request: FinanceAdapterRequest,
     now: Annotated[datetime, Depends(contract_clock)],
+    verifier: Annotated[ClaimVerifier | None, Depends(finance_approval_verifier)],
 ) -> dict[str, Any]:
     try:
         return authorize_finance_read(
@@ -844,6 +975,7 @@ def finance_adapter(
             approval_id=request.approval_id,
             write_requested=request.write_requested,
             now=now,
+            verifier=verifier,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -854,6 +986,7 @@ __all__ = [
     "CoverageRequest",
     "DesignationSnapshotRequest",
     "FinanceAdapterRequest",
+    "ClaimVerifier",
     "HistoryVerifier",
     "IdentityEvent",
     "IdentityEventRequest",
