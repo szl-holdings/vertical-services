@@ -39,7 +39,8 @@ def request(runtime, **overrides):
     return runtime.IntelligenceInvokeRequest(**values)
 
 
-def install_provider(runtime, monkeypatch, *, hook=None, status=200, contract_status=200):
+def install_provider(runtime, monkeypatch, *, hook=None, status=200,
+                     contract_status=200, health_status=200, error_headers=None):
     k = runtime.public_governed_khipu
     contract, health = identity(k)
     real_client = httpx.AsyncClient
@@ -58,16 +59,20 @@ def install_provider(runtime, monkeypatch, *, hook=None, status=200, contract_st
                 return httpx.Response(
                     contract_status,
                     content=b"<!DOCTYPE html><h1>404</h1>",
-                    headers={"content-type": "text/html; charset=utf-8"},
+                    headers={"content-type": "text/html; charset=utf-8", **(error_headers or {})},
                 )
             return httpx.Response(200, json=contract)
         if str(req.url) == k.HEALTH_URL:
+            if health_status != 200:
+                return httpx.Response(health_status, json={"private": "MUST_NOT_ECHO"},
+                                      headers=error_headers)
             return httpx.Response(200, json=health)
         assert req.method == "POST" and str(req.url) == k.ENDPOINT
         sent = json.loads(req.content)
         assert sent == {"prompt": k.PROMPT, "max_new_tokens": 32, "k": 3}
         if status != 200:
-            return httpx.Response(status, json={"state": "ABSTAIN", "private": "MUST_NOT_ECHO"})
+            return httpx.Response(status, json={"state": "ABSTAIN", "private": "MUST_NOT_ECHO"},
+                                  headers=error_headers)
         return httpx.Response(200, json=reply(k, sent))
 
     def factory(**kwargs):
@@ -190,3 +195,35 @@ def test_pinned_controller_canonicalizes_no_adapter_revision_to_lowercase(runtim
     with pytest.raises(HTTPException) as error:
         k.verify_reply(value, k.payload(k.SYSTEM, k.PROMPT))
     assert error.value.status_code == 502
+
+
+@pytest.mark.parametrize("stage,overrides,count", [
+    ("contract", {"contract_status": 429}, 1),
+    ("governed_health", {"health_status": 429}, 2),
+    ("inference", {"status": 429}, 3),
+])
+def test_public_failure_identifies_exact_stage_without_retry_or_content(
+    governed_runtime, monkeypatch, stage, overrides, count,
+):
+    import hashlib
+    r = governed_runtime
+    seen, _ = install_provider(r, monkeypatch, error_headers={
+        "Retry-After": "45", "X-Request-Id": "edge-request-123",
+        "Set-Cookie": "PRIVATE_COOKIE", "X-Private": "PRIVATE_HEADER",
+        "X-SZL-Provider-Stage": "forged-stage",
+    }, **overrides)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(r.vertical_intelligence_invoke("lyte", request(r), SCOPE))
+    exc = error.value
+    assert exc.status_code == 502
+    assert exc.detail == "model provider returned HTTP 429"
+    assert len(seen) == count
+    assert sum(method == "POST" for method, _ in seen) == (stage == "inference")
+    assert exc.headers == {
+        "X-SZL-Provider-Stage": stage, "X-SZL-Provider-HTTP-Status": "429",
+        "Retry-After": "45",
+        "X-SZL-Provider-Request-Id-SHA256": hashlib.sha256(b"edge-request-123").hexdigest(),
+    }
+    text = json.dumps({"detail": exc.detail, "headers": exc.headers})
+    assert "PRIVATE_" not in text and "MUST_NOT_ECHO" not in text
+    assert "edge-request-123" not in text and "forged-stage" not in text

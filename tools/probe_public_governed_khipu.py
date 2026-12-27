@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import secrets
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ import httpx
 INPUT_SCOPE = "FIXED_GOVERNANCE_QUERY_PROVIDER_PUBLIC_CORPUS_ONLY"
 MODEL_REVISION = "67d60ec577730747055491640cfb91fc4a4b5d25"
 SOURCE_REVISION = "1ece0d342319c1204c0391a4b445171341275f28"
+RETRY_WAIT_SECONDS = 45
 
 
 def sha(value):
@@ -145,9 +147,55 @@ def witness_once(args):
             report["path"] = exc.request.url.path
             if reports_provider_rate_limit(exc):
                 report["provider_http_status"] = 429
+            metadata = provider_failure_metadata(exc)
+            if metadata:
+                report["provider_failure"] = metadata
         elif isinstance(exc, RuntimeError):
             report["error"] = str(exc)
     return report
+
+
+def _retry_after_metadata(headers: httpx.Headers) -> dict[str, object]:
+    """Distinguish absence from an unusable delay without retaining raw text."""
+    values = headers.get_list("retry-after")
+    if "x-szl-provider-retry-after-state" in headers:
+        # An unknown, duplicate or conflicting state also forbids the fallback.
+        return {"retry_after_unusable": True}
+    if not values:
+        return {}
+    retry = values[0].strip(" \t")
+    if (len(values) == 1 and re.fullmatch(r"[0-9]{1,4}", retry)
+            and int(retry) <= 3600):
+        return {"retry_after_seconds": int(retry)}
+    return {"retry_after_unusable": True}
+
+
+def provider_failure_metadata(exc: httpx.HTTPStatusError) -> dict[str, object]:
+    """Keep only the caller's bounded stage metadata, never provider content."""
+    if (exc.request.method != "POST"
+            or exc.request.url.path != "/api/verticals/lyte/intelligence/invoke"
+            or exc.response.status_code != 502):
+        return {}
+    headers = exc.response.headers
+    stage = headers.get("x-szl-provider-stage")
+    known_stage = stage in {"contract", "governed_health", "inference"}
+    retry_metadata = _retry_after_metadata(headers)
+    if not known_stage and not retry_metadata:
+        return {}
+    result: dict[str, object] = {
+        "metadata_scope": "CALLER_REPORTED_UPSTREAM_RESPONSE",
+        "origin_authenticity_established": False,
+        **retry_metadata,
+    }
+    if known_stage:
+        result["stage"] = stage
+    status = headers.get("x-szl-provider-http-status", "")
+    if re.fullmatch(r"[1-5][0-9]{2}", status):
+        result["http_status"] = int(status)
+    request_id_sha256 = headers.get("x-szl-provider-request-id-sha256", "")
+    if re.fullmatch(r"[0-9a-f]{64}", request_id_sha256):
+        result["request_id_sha256"] = request_id_sha256
+    return result
 
 
 def main():
@@ -156,17 +204,28 @@ def main():
     parser.add_argument("--expected-revision", required=True)
     parser.add_argument("--output", default="artifacts/public-governed-khipu-probe.json")
     parser.add_argument("--retry-busy", action="store_true",
-                        help="Retry only explicit pre-generation provider contention, twice at most")
+                        help="Retry explicit provider HTTP 429, twice at most, within the wait budget")
     args = parser.parse_args()
-    # The lab declines a busy request before generation. Only the release
-    # workflow opts in. Rebuild the session, observations and plan on retry.
+    # Only the release workflow opts in. Rebuild the session, observations and
+    # plan on retry; a 429 alone does not establish its upstream request stage.
     report = witness_once(args)
     retries = []
     while (args.retry_busy and len(retries) < 2
            and report.get("provider_http_status") == 429):
-        retries.append({"http_status": report["http_status"], "provider_http_status": 429,
-                        "observed_at": time.time(), "wait_seconds": 45})
-        time.sleep(45)
+        failure = report.get("provider_failure", {})
+        if failure.get("retry_after_unusable"):
+            report["provider_retry_stop_reason"] = "RETRY_AFTER_UNUSABLE"
+            break
+        requested_wait = failure.get("retry_after_seconds")
+        if requested_wait is not None and requested_wait > RETRY_WAIT_SECONDS:
+            report["provider_retry_stop_reason"] = "RETRY_AFTER_EXCEEDS_WAIT_BUDGET"
+            break
+        retry = {"http_status": report["http_status"], "provider_http_status": 429,
+                 "observed_at": time.time(), "wait_seconds": RETRY_WAIT_SECONDS}
+        if "provider_failure" in report:
+            retry["provider_failure"] = report["provider_failure"]
+        retries.append(retry)
+        time.sleep(RETRY_WAIT_SECONDS)
         report = witness_once(args)
     if retries:
         report["capacity_retries"] = retries
