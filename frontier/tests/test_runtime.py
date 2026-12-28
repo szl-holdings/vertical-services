@@ -324,9 +324,12 @@ def test_runtime_http_capabilities_and_v2_decision(monkeypatch: pytest.MonkeyPat
         thread.join(timeout=3)
 
 
-def test_non_invokable_route_never_reaches_inference() -> None:
+def test_non_invokable_route_never_reaches_inference(monkeypatch) -> None:
     nemo = [m for m in app.VERTICALS["a11oy"]["models"] if m["id"] == "SZLHOLDINGS/szl-nemo"]
     assert nemo and nemo[0]["invokable"] is False
+    assert [m["id"] for m in app.VERTICALS["anatomy"]["models"]] == ["SZLHOLDINGS/szl-nemo"]
+    opened = []
+    monkeypatch.setattr(model_gateway, "build_opener", lambda *a, **k: opened.append(a) or (_ for _ in ()).throw(AssertionError("inference transport was opened")))
     result = model_gateway.propose(
         vertical=app.VERTICALS["anatomy"],
         objective="inspect the evidence",
@@ -347,3 +350,4 @@ def test_non_invokable_route_never_reaches_inference() -> None:
     assert result["model"] == "SZLHOLDINGS/szl-nemo"
     assert result["execution_performed"] is False
     assert "not invokable" in result["reason"]
+    assert opened == []
