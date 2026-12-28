@@ -21,7 +21,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: szl-holdings/.github/.github/workflows/reusable-workflow-lint.yml@c26bce92867766c154e16a36a30823c9ed38022b
+    uses: szl-holdings/.github/.github/workflows/reusable-workflow-lint.yml@0d8b6d2f2f4296ba95d21fcb11d279313fded790
     with:
       fail-on-zizmor-warning: false
 
@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Checkout exact source
@@ -124,7 +124,7 @@ jobs:
         vertical: [sentra, lyte, killinchu, finance, terra, counsel]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Checkout exact source
@@ -163,7 +163,7 @@ jobs:
       credential_name: ${{ steps.route.outputs.credential_name }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Checkout exact source for local writer helpers
@@ -287,7 +287,7 @@ jobs:
     concurrency:
       group: hf-write/space/SZLHOLDINGS/vertical-services
       cancel-in-progress: false
-    uses: szl-holdings/.github/.github/workflows/reusable-hf-deploy.yml@7ddbbc5e8a90df78607b770c2119aa2058419b7c
+    uses: szl-holdings/.github/.github/workflows/reusable-hf-deploy.yml@0d8b6d2f2f4296ba95d21fcb11d279313fded790
     with:
       hf-repo: SZLHOLDINGS/vertical-services
       ref: ${{ github.sha }}
@@ -314,7 +314,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Record the delegated deployment authority
@@ -361,7 +361,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Checkout exact published source
@@ -416,7 +416,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Checkout exact source
