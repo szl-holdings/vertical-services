@@ -165,10 +165,12 @@ def telemetry_projection(
     receipt_id: str | None = None,
     query: str | None = None,
 ) -> dict[str, Any]:
-    """Read the caller's bounded, receipt-verified telemetry projection."""
+    """Summarize verified retained matches and return the newest up to limit."""
     with STATE_LOCK:
         raw = list(TELEMETRY.get(session, ()))
     selected: list[dict[str, Any]] = []
+    retained_match_count = 0
+    labels: set[str] = set()
     active_filters = filters or {}
     needle = query.casefold() if query is not None else None
     for record in reversed(raw):
@@ -183,13 +185,16 @@ def telemetry_projection(
             needle in str(public.get(key, "")).casefold() for key in TELEMETRY_FIELDS
         ):
             continue
-        selected.append(public)
-        if len(selected) >= limit:
-            break
-    labels = {item["truth_label"] for item in selected}
+        # A smaller page must not hide unavailable evidence from the summary.
+        retained_match_count += 1
+        labels.add(public["truth_label"])
+        if len(selected) < limit:
+            selected.append(public)
     return {
         "schema": TELEMETRY_SCHEMA,
         "count": len(selected),
+        "retained_match_count": retained_match_count,
+        "truncated": retained_match_count > len(selected),
         "limit": limit,
         "items": selected,
         "filters": {key: value for key, value in active_filters.items() if value is not None},
