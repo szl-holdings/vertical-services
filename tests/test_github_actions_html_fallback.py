@@ -1,5 +1,6 @@
 """A public GitHub Actions page may rescue an unauthenticated REST quota failure."""
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -224,3 +225,128 @@ def test_unrecognized_running_label_still_fails_closed():
         parse_public_actions_page(page, "text/html", REPO, 10)
     assert error.value.status_code == 502
     assert error.value.detail == "public Actions page schema is not recognized"
+
+
+def _react_run(run_id=52200307353):
+    return {
+        "id": str(run_id),
+        "runUrl": f"{URL}/runs/{run_id}",
+        "runNumber": 143,
+        "name": "Scorecard",
+        "workflowName": "Scorecard",
+        "title": "Update availability tests (#190)",
+        "titleHtml": {"value": "UNUSED_MARKUP_FIXTURE"},
+        "state": {"status": "WORKFLOW_RUN_STATUS_COMPLETED",
+                  "conclusion": "WORKFLOW_RUN_CONCLUSION_SUCCESS"},
+        "createdAt": {"timestamp": "2026-12-28T01:10:54Z", "isToday": True},
+        "branch": {"name": "refs/heads/main", "title": "main",
+                   "url": f"/szl-holdings/{REPO}/tree/refs/heads/main"},
+        "description": {"primaryText": "Commit", "action": "pushed",
+                        "linkText": "a" * 7,
+                        "linkUrl": f"/szl-holdings/{REPO}/commit/{'a' * 40}",
+                        "actorName": "UNUSED_ACTOR_FIXTURE"},
+        "aliveChannel": "UNUSED_CHANNEL_FIXTURE",
+    }
+
+
+def _react_page(rows, *, scripts=1, repo=REPO):
+    data = json.dumps({"payload": {"allWorkflowRunsRoute": {
+        "workflowRuns": rows, "totalCount": 2850, "aliveChannel": "UNUSED_ROUTE_FIXTURE",
+    }}})
+    script = f'<script type="application/json" data-target="react-app.embeddedData">{data}</script>'
+    return (f'<react-app app-name="repo" initial-path="/szl-holdings/{repo}/actions">'
+            f'{script * scripts}</react-app>').encode()
+
+
+def test_react_actions_quota_fallback_reports_page_evidence_only(monkeypatch):
+    monkeypatch.delenv("GITHUB_READ_TOKEN", raising=False)
+    running = _react_run(52200307326)
+    running["state"] = {"status": "WORKFLOW_RUN_STATUS_IN_PROGRESS"}
+    failure = _react_run(52200307325)
+    failure["state"]["conclusion"] = "WORKFLOW_RUN_CONCLUSION_FAILURE"
+    failure["description"] = {
+        "primaryText": "Pull request", "action": "synchronize", "linkText": "#190",
+        "linkUrl": f"/szl-holdings/{REPO}/pull/190",
+    }
+    page = _react_page([_react_run(), running, failure])
+
+    def handler(request):
+        if request.url.host == "api.github.com":
+            return httpx.Response(429)
+        assert str(request.url) == URL
+        return httpx.Response(200, headers={"content-type": "text/html"}, content=page)
+
+    result = fetch_connector(vertical="lyte", connector_id="github-actions",
+                             request=_request(), session_scope="8" * 64,
+                             transport=httpx.MockTransport(handler))
+    assert result["receipt"]["payload_sha256"] == hashlib.sha256(page).hexdigest()
+    assert result["receipt"]["source_url"] == URL
+    assert result["receipt"]["truth_label"] == "REPORTED"
+    summary = result["observation"]
+    assert summary["coverage"] == "PAGE_FIRST_N"
+    assert summary["source_representation"] == "PUBLIC_GITHUB_ACTIONS_HTML"
+    assert summary["total_count"] is None
+    assert (summary["returned"], summary["completed"], summary["failed_or_cancelled"]) == (3, 2, 1)
+    assert summary["success_rate"] == 0.5
+    success, active, failed = summary["runs"]
+    assert success["id"] == 52200307353 and success["run_number"] == 143
+    assert success["html_url"] == f"{URL}/runs/52200307353"
+    assert success["created_at"] == "2026-12-28T01:10:54Z"
+    assert success["event"] == "push" and success["name"] == "Scorecard"
+    assert success["display_title"] == "Update availability tests (#190)"
+    assert success["conclusion"] == "success" and success["head_sha"] == "a" * 40
+    assert active["status"] == "in_progress" and active["conclusion"] is None
+    assert failed["status"] == "completed" and failed["conclusion"] == "failure"
+    assert failed["event"] == "pull_request" and failed["head_sha"] is None
+    assert "UNUSED_" not in json.dumps(summary)
+
+
+def test_react_actions_first_n_excludes_later_completions():
+    from szl_verticals.connector_github_html import parse_public_actions_page
+
+    active = _react_run()
+    active["state"] = {"status": "WORKFLOW_RUN_STATUS_IN_PROGRESS"}
+    summary = parse_public_actions_page(_react_page([active, _react_run(123)]), "text/html", REPO, 1)
+    assert summary["returned"] == 1 and summary["completed"] == 0
+    assert summary["success_rate"] is None
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("runUrl", "https://github.com/szl-holdings/other/actions/runs/52200307353"),
+    ("runUrl", f"{URL}/runs/52200307354"),
+    ("description.linkUrl", f"/szl-holdings/other/commit/{'a' * 40}"),
+    ("description.linkUrl", f"/szl-holdings/{REPO}/commit/aaaaaaa"),
+    ("createdAt.timestamp", "2026-02-30T23:00:00Z"),
+    ("createdAt.timestamp", "2026-12-28T01:10:54"),
+    ("state.status", "WORKFLOW_RUN_STATUS_IN_PROGRESS"),
+    ("state.status", "WORKFLOW_RUN_STATUS_UNKNOWN"),
+    ("state.conclusion", "WORKFLOW_RUN_CONCLUSION_UNKNOWN"),
+    ("state", {"status": "WORKFLOW_RUN_STATUS_COMPLETED"}),
+    ("runNumber", True),
+])
+def test_react_actions_rejects_inconsistent_row(field, value):
+    from szl_verticals.connector_github_html import parse_public_actions_page
+
+    row = _react_run()
+    parent, _, child = field.rpartition(".")
+    (row[parent] if parent else row)[child] = value
+    with pytest.raises(HTTPException) as error:
+        parse_public_actions_page(_react_page([_react_run(123), row]), "text/html", REPO, 10)
+    assert error.value.status_code == 502
+
+
+@pytest.mark.parametrize("page", [
+    _react_page([_react_run(), _react_run()]),
+    _react_page([_react_run()], scripts=2),
+    _react_page([_react_run()], repo="another-repository"),
+    _react_page([_react_run()]).replace(b'"runNumber":', b'"runNumber": 3, "runNumber":'),
+    _react_page([_react_run()]) + HTML,
+    _react_page([_react_run()]).removesuffix(b"</react-app>"),
+], ids=["duplicate-run", "duplicate-data", "unrelated-wrapper", "duplicate-field",
+        "mixed-rows", "unclosed-wrapper"])
+def test_react_actions_rejects_ambiguous_source(page):
+    from szl_verticals.connector_github_html import parse_public_actions_page
+
+    with pytest.raises(HTTPException) as error:
+        parse_public_actions_page(page, "text/html", REPO, 10)
+    assert error.value.status_code == 502
