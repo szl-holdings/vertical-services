@@ -47,7 +47,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "planner",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         },
         {
           "id": "SZLHOLDINGS/szl-receiptagent-qwen35-0.8b-v2",
@@ -136,7 +137,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "mission-planner",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         }
       ],
       "kernels": [
@@ -228,7 +230,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "outcome-reasoner",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         }
       ],
       "kernels": [
@@ -399,7 +402,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "diligence-planner",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         },
         {
           "id": "SZLHOLDINGS/szl-receiptagent-qwen35-0.8b-v2",
@@ -490,7 +494,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "research-planner",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         },
         {
           "id": "SZLHOLDINGS/szl-receiptagent-qwen35-0.8b-v2",
@@ -594,7 +599,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "issue-spotting-planner",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         }
       ],
       "kernels": [
@@ -680,7 +686,8 @@
         {
           "id": "SZLHOLDINGS/szl-nemo",
           "role": "system-explainer",
-          "execution": "PROPOSAL_ONLY"
+          "execution": "PROPOSAL_ONLY",
+          "invokable": false
         }
       ],
       "kernels": [

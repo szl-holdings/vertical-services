@@ -158,7 +158,8 @@ def select_model(vertical: Mapping[str, Any], preferred_role: str | None = None)
         for row in models:
             if str(row.get("role", "")).lower() == role:
                 return dict(row)
-    return dict(models[0])
+    invokable = [row for row in models if row.get("invokable") is not False]
+    return dict((invokable or models)[0])
 
 
 def _evidence_lines(evidence: Any) -> list[str]:
@@ -265,6 +266,13 @@ def propose(
         requested_action=requested_action,
         evidence=evidence,
     )
+    if selected.get("invokable") is False:
+        return route_only_result(
+            vertical=vertical,
+            model=selected,
+            messages=messages,
+            reason="This model route is not invokable (no inference checkpoint); no live call was made and no output was fabricated.",
+        )
     runtime = config or InferenceConfig.from_env()
     if runtime.mode != "openai_compatible":
         return route_only_result(
@@ -440,6 +448,30 @@ def self_test() -> dict[str, Any]:
     assert result["authorization"] == "NONE"
     assert result["execution_performed"] is False
     assert result["content"] is None
+    live = InferenceConfig(
+        mode="openai_compatible",
+        base_url="http://localhost:9",
+        chat_path="/v1/chat/completions",
+        allowed_hosts=frozenset({"localhost"}),
+        token=None,
+        timeout_seconds=1.0,
+        max_tokens=64,
+        temperature=0.0,
+    )
+    blocked = propose(
+        vertical={**vertical, "models": [{**vertical["models"][0], "invokable": False}]},
+        objective="inspect evidence",
+        requested_action="prepare a recommendation",
+        evidence=[{"source": "test", "claim": "bounded fact"}],
+        config=live,
+    )
+    assert blocked["state"] == "ROUTE_ONLY"
+    assert blocked["execution_performed"] is False
+    assert "not invokable" in blocked["reason"]
+    mixed = {**vertical, "models": [{"id": "SZLHOLDINGS/szl-nemo", "role": "planner", "invokable": False},
+                                    {"id": "SZLHOLDINGS/A11OY-MINI", "role": "bounded-analyst"}]}
+    assert select_model(mixed)["id"] == "SZLHOLDINGS/A11OY-MINI"
+    assert select_model(mixed, "planner")["id"] == "SZLHOLDINGS/szl-nemo"
     return {"ok": True, "gateway_receipt_sha256": result["gateway_receipt_sha256"]}
 
 
