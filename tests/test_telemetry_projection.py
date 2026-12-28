@@ -264,3 +264,41 @@ def test_search_filters_the_full_retained_history_before_limiting_results():
         assert result["count"] == 1
         assert result["items"][0]["trace_id"] == "oldest-search-hit"
         assert result["limit"] == 1
+
+
+@pytest.mark.parametrize("route", ["/lyte/v1/telemetry", "/api/verticals/lyte/telemetry"])
+@pytest.mark.parametrize("search", [False, True])
+def test_limit_does_not_hide_unavailable_matches(route, search):
+    for trace, state in (("older", "UNAVAILABLE"), ("newer", "OBSERVED")):
+        response = client.post(route, json=event_payload(trace_id=trace, source_state=state))
+        assert response.status_code == 200
+
+    path = f"{route}/search" if search else route
+    both = {"q": "canary"} if search else {"cohort": "canary"}
+    page = client.get(path, params={**both, "limit": 1}).json()
+    assert [item["trace_id"] for item in page["items"]] == ["newer"]
+    assert page["items"][0]["truth_label"] == "REPORTED"
+    assert page["count"] == 1
+    assert page["retained_match_count"] == 2
+    assert page["truncated"] is True
+    assert page["contains_unavailable"] is True
+    assert page["truth_label"] == "UNAVAILABLE"
+    assert page["coverage_denominator"] == "NOT_PROVEN"
+
+    # A non-matching older event must affect neither the label nor truncation.
+    only_newer = {"q": "newer"} if search else {"trace_id": "newer"}
+    exact = client.get(path, params={**only_newer, "limit": 1}).json()
+    assert exact["retained_match_count"] == exact["count"] == 1
+    assert exact["truncated"] is False
+    assert exact["contains_unavailable"] is False
+    assert exact["truth_label"] == "REPORTED"
+
+
+def test_retained_match_count_excludes_invalid_receipts():
+    route = "/lyte/v1/telemetry"
+    assert client.post(route, json=event_payload()).status_code == 200
+    telemetry.TELEMETRY[session_scope(SESSION)][-1]["latency_ms"] = 999
+    empty = client.get(route, params={"limit": 1}).json()
+    assert empty["retained_match_count"] == empty["count"] == 0
+    assert empty["truncated"] is False
+    assert empty["truth_label"] == "UNAVAILABLE"
