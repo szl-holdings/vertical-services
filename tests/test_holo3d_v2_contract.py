@@ -215,8 +215,39 @@ class Holo3dV2Contract(unittest.TestCase):
         self.assertIn("GAP reason: auth_required", gap["text"])
         other = by_label["federal-register"]
         self.assertEqual(other["kind"], 4)
-        self.assertIn("no_reading_in_scope", other["text"])
+        self.assertIn("readings_not_requested", other["text"])
         self.assertEqual(scene["gaps"], 2)
+        self.assertTrue(any("CONFIGURATION ONLY" in c for c in scene["chips"]))
+        self.assertFalse(any("LIVE READINGS IN SCOPE" in c for c in scene["chips"]))
+
+    def test_session_zero_is_distinct_from_unknown_or_unscoped_counts(self) -> None:
+        cases = []
+        for scope, count in [
+            ("HASHED_CALLER_SESSION", 0), ("HASHED_CALLER_SESSION", None),
+            ("HASHED_CALLER_SESSION", "0"), ("NOT_SCOPED_NO_GLOBAL_COUNTS", 0),
+        ]:
+            payload = copy.deepcopy(self.payloads["counsel"])
+            payload["readiness"]["readiness_mode"] = "SESSION_SCOPED"
+            payload["readiness"]["live_data"].update(
+                scope=scope, observed_in_scope=False, observations=0, connectors_observed=count
+            )
+            cases.append({"payload": payload, "key": "counsel"})
+        zero, *unknown = run_model(cases)
+        self.assertTrue(any("0 observations, 0 of 2 connectors" in c for c in zero["chips"]))
+        self.assertTrue(any("no_reading_in_scope" in s for s in zero["readout"]))
+        for scene in unknown:
+            self.assertTrue(any("readings_unavailable" in s for s in scene["readout"]))
+            self.assertFalse(any("LIVE READINGS IN SCOPE" in c for c in scene["chips"]))
+
+    def test_another_vertical_cannot_supply_the_live_readings(self) -> None:
+        payload = copy.deepcopy(self.payloads["finance"])
+        payload["readiness"].update(vertical="lyte", readiness_mode="SESSION_SCOPED")
+        payload["readiness"]["live_data"].update(
+            scope="HASHED_CALLER_SESSION", observed_in_scope=True, observations=1, connectors_observed=1
+        )
+        scene = run_model([{"payload": payload, "key": "finance"}])[0]
+        self.assertFalse(any("LIVE READINGS IN SCOPE" in c for c in scene["chips"]))
+        self.assertTrue(any("readings_unavailable" in s for s in scene["readout"]))
 
     def test_layout_is_digest_seeded_and_reproducible(self) -> None:
         payload = self.payloads["finance"]
@@ -316,7 +347,10 @@ class Holo3dV2Contract(unittest.TestCase):
 
     def test_session_scoped_connector_reading_is_not_attributed_or_solid(self) -> None:
         payload = copy.deepcopy(self.payloads["finance"])
-        payload["readiness"]["live_data"].update({"observed_in_scope": True, "observations": 2, "connectors_observed": 1})
+        payload["readiness"]["readiness_mode"] = "SESSION_SCOPED"
+        payload["readiness"]["live_data"].update(
+            scope="HASHED_CALLER_SESSION", observed_in_scope=True, observations=2, connectors_observed=1
+        )
         scene = run_model([{"payload": payload, "key": "finance"}])[0]
         connectors = [n for n in scene["nodes"] if n["group"] == "connector"]
         self.assertTrue(all(n["kind"] == 3 for n in connectors))

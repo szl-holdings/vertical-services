@@ -261,7 +261,7 @@ HOLO3D_JS = """
     var organs = isArr(anatomy.organs) ? anatomy.organs.slice(0, 12) : [];
     var formulas = isArr(payload.formulas) ? payload.formulas.slice(0, 24) : [];
     var connectors = isArr(payload.connectors) ? payload.connectors.slice(0, 24) : [];
-    var ready = payload.readiness && typeof payload.readiness === "object" ? payload.readiness : null;
+    var ready = payload.readiness && payload.readiness.vertical === vname ? payload.readiness : null;
     var rev = payload.source && typeof payload.source === "object" ? validRevision(payload.source.source_revision) : "";
     var seedBase = (rev || "NOREV") + "|" + vname;
     var nodes = [], lines = [], readout = [], chips = [], gaps = 0, TAU = Math.PI * 2, i;
@@ -318,14 +318,21 @@ HOLO3D_JS = """
     }
 
     var live = ready && ready.live_data && typeof ready.live_data === "object" ? ready.live_data : null;
-    var observedN = live && isFinite(Number(live.connectors_observed)) ? Number(live.connectors_observed) : null;
+    var configOnly = ready && ready.readiness_mode === "CONFIGURATION_ONLY";
+    // Null counts are unknown. Only a caller-scoped result can establish zero.
+    var countsKnown = live && ready.readiness_mode === "SESSION_SCOPED" && live.scope === "HASHED_CALLER_SESSION" &&
+      Number.isSafeInteger(live.observations) && Number.isSafeInteger(live.connectors_observed) &&
+      live.connectors_observed >= 0 && live.connectors_observed <= live.observations &&
+      live.connectors_observed <= connectors.length && live.observed_in_scope === (live.observations > 0) &&
+      live.observed_in_scope === (live.connectors_observed > 0);
     for (i = 0; i < connectors.length; i++) {
       var c = connectors[i] && typeof connectors[i] === "object" ? connectors[i] : {};
       var cid = clean(c.id || ("connector" + i), 48);
       var cstate = clean(c.state, 32) || "UNKNOWN";
       var reason, ck;
       if (cstate !== "READY") { reason = cstate.toLowerCase(); ck = K.GAP; }
-      else if (observedN === 0 || observedN === null) { reason = "no_reading_in_scope"; ck = K.GAP; }
+      else if (!countsKnown) { reason = configOnly ? "readings_not_requested" : "readings_unavailable"; ck = K.GAP; }
+      else if (!live.observed_in_scope) { reason = "no_reading_in_scope"; ck = K.GAP; }
       else { reason = "reading_not_attributed_per_connector"; ck = K.OUTLINE; }
       if (ck === K.GAP) { gaps++; }
       var cpos = place(seedBase, "connector:" + cid, ((i + 0.5) / Math.max(1, connectors.length)) * TAU, 1.35, 0.4);
@@ -354,9 +361,11 @@ HOLO3D_JS = """
     chips.push(["REVISION " + (rev ? rev.slice(0, 12) : "UNKNOWN (server reported no usable revision; layout unseeded)"), rev ? "ok" : "off"]);
     if (ready) {
       chips.push(["READINESS " + clean(ready.status, 24) + " | label " + clean(ready.truth_label, 16), ready.ready === true ? "ok" : "off"]);
-      if (live) {
-        chips.push(["LIVE READINGS IN SCOPE: " + clean(live.observations, 8) + " observations, " + clean(live.connectors_observed, 8) + " of " + connectors.length + " connectors" +
-                    (live.observed_in_scope === true ? "" : " (none fetched this session)"), live.observed_in_scope === true ? "ok" : "note"]);
+      if (countsKnown) {
+        chips.push(["LIVE READINGS IN SCOPE: " + live.observations + " observations, " + live.connectors_observed + " of " + connectors.length + " connectors",
+                    live.observed_in_scope ? "ok" : "note"]);
+      } else {
+        chips.push([configOnly ? "CONFIGURATION ONLY | Session readings were not requested" : "Session readings unavailable", "note"]);
       }
       if (ready.store && typeof ready.store === "object" && ready.store.durability) {
         chips.push(["STORE " + clean(ready.store.durability, 24), ready.store.durability === "EPHEMERAL_FILE" ? "note" : "ok"]);

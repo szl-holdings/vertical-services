@@ -114,18 +114,35 @@ def test_client_error_still_returns_without_retry(monkeypatch):
     assert len(requests) == 1 and sleeps == []
 
 
+def scoped_readiness(vertical):
+    return {
+        "vertical": vertical, "ready": True, "production_ready": True,
+        "configuration_ready": True, "readiness_mode": "SESSION_SCOPED",
+        "status": "READY", "connectors": [{"id": "test-connector"}],
+        "build": {"state": "OBSERVED", "revision": "a" * 40},
+        "live_data": {
+            "scope": "HASHED_CALLER_SESSION", "observed_in_scope": True,
+            "observations": 1, "connectors_observed": 1,
+        },
+    }
+
+
 def test_later_readiness_failure_retains_earlier_readiness(monkeypatch, tmp_path):
     def handler(request):
         if request.url.path.endswith("/fetch"):
             return httpx.Response(200, json=observation())
         if request.url.path == "/api/verticals/sentra/readyz":
-            return httpx.Response(200, json={"ready": True, "live_data": {"observed_in_scope": True}})
+            return httpx.Response(200, json=scoped_readiness("sentra"))
         return httpx.Response(503, content=b"unavailable")
     probe, output, sleeps = setup_main(monkeypatch, tmp_path, handler)
     assert probe.main() == 1
     report = json.loads(output.read_text())
     assert len(report["probes"]) == 11
-    assert report["vertical_readiness"] == {"sentra": {"http_status": 200, "ready": True, "status": None, "live_data": {"observed_in_scope": True}, "build": None, "lambda_advisory": None}}
+    expected = scoped_readiness("sentra")
+    del expected["connectors"]
+    assert report["vertical_readiness"] == {"sentra": {
+        **expected, "http_status": 200, "lambda_advisory": None,
+    }}
     assert report["request_failure"]["url"].endswith("/api/verticals/lyte/readyz")
     assert report["complete"] is False and sleeps == [5, 15, 45, 45]
     assert report["experiences"] == [] and "root_readiness" not in report
@@ -159,9 +176,13 @@ def successful_handler():
                 "live_data": {"observed_in_scope": True},
             })
         if path.endswith("/readyz"):
-            return httpx.Response(200, json={"ready": True, "live_data": {"observed_in_scope": True}})
+            assert request.headers["X-SZL-Session"] == "PRIVATE_SESSION_FIXTURE"
+            return httpx.Response(200, json=scoped_readiness(path.split("/")[-2]))
         if path == "/api/build-info":
-            return httpx.Response(200, json={"build": {"state": "OBSERVED"}, "source_binding": {"bindings_agree": True}})
+            return httpx.Response(200, json={
+                "build": {"state": "OBSERVED", "revision": "a" * 40},
+                "source_binding": {"bindings_agree": True},
+            })
         if path.startswith("/experience/"):
             alias = path.rsplit("/", 1)[-1]
             _, title, motif = probe_for_contract.EXPERIENCES[alias]
@@ -196,6 +217,43 @@ def test_complete_success_remains_pass(monkeypatch, tmp_path):
     assert report["status"] == "PASS" and report["complete"] is True
     assert len(report["probes"]) == 11 and len(report["experiences"]) == 6
     assert "request_failure" not in report and sleeps == []
+
+
+@pytest.mark.parametrize(("readiness", "live"), [
+    ({"vertical": "lyte"}, {}),
+    ({"status": "DEGRADED"}, {}),
+    ({"build": {"state": "OBSERVED", "revision": "b" * 40}}, {}),
+    ({"build": None}, {}),
+    ({"connectors": None}, {}),
+    ({"production_ready": False}, {}),
+    ({"configuration_ready": False}, {}),
+    ({"readiness_mode": "CONFIGURATION_ONLY"}, {}),
+    ({}, {"scope": "NOT_SCOPED_NO_GLOBAL_COUNTS"}),
+    ({}, {"observed_in_scope": "false"}),
+    ({}, {"observations": True}),
+    ({}, {"observations": 2**53}),
+    ({}, {"observations": 3, "connectors_observed": 2}),
+    ({}, {"connectors_observed": 0}),
+    ({}, {"connectors_observed": 2}),
+])
+def test_root_pass_cannot_mask_invalid_vertical_evidence(monkeypatch, tmp_path, readiness, live):
+    successful = successful_handler()
+
+    def handler(request):
+        if request.url.path == "/api/verticals/sentra/readyz":
+            body = scoped_readiness("sentra")
+            body.update(readiness)
+            body["live_data"].update(live)
+            return httpx.Response(200, json=body)
+        return successful(request)
+
+    probe, output, sleeps = setup_main(monkeypatch, tmp_path, handler)
+    assert probe.main() == 1
+    report = json.loads(output.read_text())
+    assert report["status"] == "FAIL" and report["complete"] is False
+    assert report["root_readiness"]["body"]["production_ready"] is True
+    assert len(report["failures"]) == 1 and report["failures"][0].startswith("sentra:")
+    assert sleeps == []
 
 
 def test_anonymous_configuration_green_cannot_pass_scoped_root_probe(monkeypatch, tmp_path):

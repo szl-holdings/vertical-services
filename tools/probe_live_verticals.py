@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import secrets
 import time
 from contextlib import contextmanager
@@ -290,7 +291,11 @@ def main() -> int:
             )
             vertical_readiness[vertical] = {
                 "http_status": response.status_code,
+                "vertical": body.get("vertical"),
                 "ready": body.get("ready"),
+                "configuration_ready": body.get("configuration_ready"),
+                "production_ready": body.get("production_ready"),
+                "readiness_mode": body.get("readiness_mode"),
                 "status": body.get("status"),
                 "live_data": body.get("live_data"),
                 "build": body.get("build"),
@@ -298,7 +303,27 @@ def main() -> int:
             }
             if body.get("ready") is not True:
                 failures.append(f"{vertical}: readiness is not true")
-            if not live_data.get("observed_in_scope"):
+            if (
+                body.get("vertical") != vertical
+                or body.get("status") != "READY"
+                or body.get("configuration_ready") is not True
+                or body.get("production_ready") is not True
+                or body.get("readiness_mode") != "SESSION_SCOPED"
+                or live_data.get("scope") != "HASHED_CALLER_SESSION"
+            ):
+                failures.append(f"{vertical}: invalid vertical or production readiness scope")
+            observations = live_data.get("observations")
+            connectors = live_data.get("connectors_observed")
+            configured = body.get("connectors")
+            # The UI uses Number.isSafeInteger. Never pass counts it cannot render.
+            if (
+                live_data.get("observed_in_scope") is not True
+                or type(observations) is not int
+                or type(connectors) is not int
+                or not 0 < connectors <= observations < 2**53
+                or not isinstance(configured, list)
+                or connectors > len(configured)
+            ):
                 failures.append(f"{vertical}: live observation not visible")
 
         for alias, (canonical, title, motif) in EXPERIENCES.items():
@@ -409,12 +434,26 @@ def main() -> int:
             or root_body.get("production_ready") is not True
         ):
             failures.append("root readiness is not bound to production evidence for the supplied session")
+        revision = build.get("revision")
         if (
             build_info.status_code != 200
             or build.get("state") != "OBSERVED"
+            or not isinstance(revision, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", revision)
             or source_binding.get("bindings_agree") is not True
         ):
             failures.append("build source identity is not closed")
+        else:
+            for name, evidence in vertical_readiness.items():
+                if evidence["http_status"] != 200:
+                    continue
+                seen = evidence["build"]
+                if (
+                    not isinstance(seen, dict)
+                    or seen.get("state") != "OBSERVED"
+                    or seen.get("revision") != revision
+                ):
+                    failures.append(f"{name}: build revision differs from build-info")
 
     report["status"] = "PASS" if not failures else "FAIL"
     report["complete"] = not failures
