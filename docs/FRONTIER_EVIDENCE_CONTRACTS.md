@@ -11,6 +11,22 @@ These routes accept caller-provided, already-authorized observations. They do no
 - POST /lyte/v1/profiling/evidence binds CPU and heap profiles to an exact worker revision, capture window, traffic precondition, and source-map state; it never represents a profile as historical replay.
 - POST /finance/v1/adapter/authorize returns a read-only authorization receipt with actor, tenant, scopes, freshness, source revision, and an audit hash. Writes always deny and missing human approval remains review-required.
 
+## Coverage and read evidence
+
+A server-owned `contract_evidence_verifier` must confirm the exact operation,
+normalized observation, and validity at the server clock. Deployments must
+supply an independent reader that checks the current evidence, expiry,
+revocation and matching scope. The default has no reader. Missing evidence,
+exceptions and responses other than boolean true cannot approve a claim.
+
+For `terra.coverage`, bind the source, NYC jurisdiction, scope, record count,
+conflicts, state, observation and freshness window. The three NYC parcel and
+violation connectors cap that window. Without matching evidence the coverage
+and truth label stay UNAVAILABLE. For `finance.read`, match the approval to
+the actor, tenant, complete query, read and field scopes, source revision,
+observation, window and write flag. An ID alone leaves REVIEW_REQUIRED.
+The finance audit hash records the decision. It cannot authorize a read.
+
 ## Identity replay state
 
 - Designation state and deduplication are scoped to `(entity_id, source_id)`. A removal for one entity or source never clears another's designation.
