@@ -15,6 +15,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
 
+from .connector_specs import CONNECTORS
 from .core import StrictModel
 from .evidence_contract import sha256_payload
 
@@ -37,6 +38,29 @@ HistoryVerifier = Callable[[str, str, tuple["IdentityEvent", ...], "dict[str, An
 def contract_clock() -> datetime:
     """Server clock for time admission; routes depend on it so it can be injected."""
     return datetime.now(timezone.utc)
+
+
+# Server-owned verifier checks the evidence for the complete observation at
+# the supplied UTC instant. The HTTP client never chooses the verifier.
+EvidenceVerifier = Callable[[str, Mapping[str, Any], datetime], bool]
+
+
+def contract_evidence_verifier() -> EvidenceVerifier | None:
+    """Override at the application boundary with the admitted evidence reader."""
+    return None
+
+
+def _confirmed(
+    verifier: EvidenceVerifier | None, kind: str, claim: dict[str, Any], now: datetime
+) -> bool:
+    if verifier is None:
+        return False
+    try:
+        return verifier(kind, claim, now) is True
+    except Exception:
+        # An unavailable reader cannot make a positive claim. Keep its
+        # diagnostics out of the public response.
+        return False
 
 
 def identity_history_verifier() -> HistoryVerifier | None:
@@ -529,6 +553,7 @@ def evaluate_coverage(
     expected_scope: str,
     state: str = "OBSERVED",
     conflict_count: int = 0,
+    evidence_verifier: EvidenceVerifier | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Return freshness and scope metadata without claiming universal coverage.
@@ -548,11 +573,31 @@ def evaluate_coverage(
         freshness_state = "FRESH"
     else:
         freshness_state = "STALE"
+    connector = CONNECTORS.get(source_id)
+    in_scope = (
+        connector is not None
+        and connector.vertical == "terra"
+        and connector.id == source_id
+        and source_id in {"nyc-pluto", "nyc-hpd-violations", "nyc-dob-violations"}
+        and jurisdiction == "NYC"
+        and 0 < freshness_seconds <= connector.freshness_seconds
+    )
     bound = (
-        freshness_state == "FRESH"
+        in_scope
+        and freshness_state == "FRESH"
         and bool(expected_scope.strip())
         and record_count > 0
         and conflict_count == 0
+        and _confirmed(evidence_verifier, "terra.coverage", {
+            "source_id": source_id,
+            "jurisdiction": jurisdiction,
+            "observed_at": observed.isoformat(),
+            "freshness_seconds": freshness_seconds,
+            "record_count": record_count,
+            "expected_scope": expected_scope,
+            "state": state,
+            "conflict_count": conflict_count,
+        }, current)
     )
     return {
         "schema": "szl.terra-coverage-contract/v1",
@@ -572,7 +617,7 @@ def evaluate_coverage(
         "unavailable_reason": (
             None
             if bound
-            else "source is stale, unavailable, empty, or has unresolved conflicts"
+            else "source or scope is unverified, stale, unavailable, empty, or conflicting"
         ),
     }
 
@@ -600,6 +645,7 @@ def identity_replay(
 @frontier_contracts.post("/terra/v1/coverage/evaluate")
 def terra_coverage(
     request: CoverageRequest,
+    verifier: Annotated[EvidenceVerifier | None, Depends(contract_evidence_verifier)],
     now: Annotated[datetime, Depends(contract_clock)],
 ) -> dict[str, Any]:
     try:
@@ -612,6 +658,7 @@ def terra_coverage(
             expected_scope=request.expected_scope,
             state=request.state,
             conflict_count=request.conflict_count,
+            evidence_verifier=verifier,
             now=now,
         )
     except ValueError as exc:
@@ -737,6 +784,7 @@ def authorize_finance_read(
     freshness_seconds: int,
     approval_id: str | None = None,
     write_requested: bool = False,
+    evidence_verifier: EvidenceVerifier | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Authorize only fresh, scoped, read-only finance queries.
@@ -767,9 +815,23 @@ def authorize_finance_read(
     elif freshness_state != "FRESH":
         decision = "REVIEW_REQUIRED"
         reason = "source observation is stale"
-    elif not approval_id:
+    elif not approval_id or not approval_id.strip():
         decision = "REVIEW_REQUIRED"
         reason = "human approval receipt is required before data release"
+    elif not _confirmed(evidence_verifier, "finance.read", {
+        "actor_id": actor_id,
+        "tenant_id": tenant_id,
+        "scopes": sorted(scopes),
+        "field_scopes": sorted(field_scopes),
+        "query": query,
+        "source_revision": source_revision,
+        "observed_at": observed.isoformat(),
+        "freshness_seconds": freshness_seconds,
+        "approval_id": approval_id,
+        "write_requested": write_requested,
+    }, current):
+        decision = "REVIEW_REQUIRED"
+        reason = "human approval could not be verified for this read"
     else:
         decision = "ALLOW_READ"
         reason = None
@@ -829,6 +891,7 @@ def lyte_profiling(request: ProfilingEvidenceRequest) -> dict[str, Any]:
 @frontier_contracts.post("/finance/v1/adapter/authorize")
 def finance_adapter(
     request: FinanceAdapterRequest,
+    verifier: Annotated[EvidenceVerifier | None, Depends(contract_evidence_verifier)],
     now: Annotated[datetime, Depends(contract_clock)],
 ) -> dict[str, Any]:
     try:
@@ -843,6 +906,7 @@ def finance_adapter(
             freshness_seconds=request.freshness_seconds,
             approval_id=request.approval_id,
             write_requested=request.write_requested,
+            evidence_verifier=verifier,
             now=now,
         )
     except ValueError as exc:
@@ -861,6 +925,8 @@ __all__ = [
     "ProfilingEvidenceRequest",
     "authorize_finance_read",
     "contract_clock",
+    "contract_evidence_verifier",
+    "EvidenceVerifier",
     "designation_snapshot",
     "evaluate_coverage",
     "frontier_contracts",

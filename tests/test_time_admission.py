@@ -62,6 +62,7 @@ def terra(observed_at, *, now=NOW, freshness_seconds=3600):
         freshness_seconds=freshness_seconds,
         record_count=10,
         expected_scope="NYC PLUTO 2026 Q4",
+        evidence_verifier=lambda *_: True,  # Isolate the clock contract.
         now=now,
     )
 
@@ -77,6 +78,7 @@ def finance(observed_at, *, now=NOW, freshness_seconds=3600):
         observed_at=observed_at,
         freshness_seconds=freshness_seconds,
         approval_id="approval-1",
+        evidence_verifier=lambda *_: True,  # Isolate the clock contract.
         now=now,
     )
 
@@ -336,3 +338,109 @@ def test_terra_route_far_future_is_not_bound():
         "/terra/v1/coverage/evaluate", json=_terra_body("2999-01-01T00:00:00Z")
     )
     assert response.status_code != 200 or response.json()["coverage_state"] != "BOUND"
+
+
+@pytest.mark.parametrize("changes", [
+    {"jurisdiction": "Atlantis"},
+    {"jurisdiction": " "},
+    {"source_id": "unregistered-source"},
+    {"source_id": "federal-register"},
+    {"source_id": "nyc-pluto", "expected_scope": "Atlantis PLUTO"},
+    {"source_id": "nyc-pluto", "expected_scope": "NYC HPD"},
+    {"source_id": "nyc-pluto", "expected_scope": "NYC PLUTOX"},
+    {"source_id": "nyc-pluto", "expected_scope": "NYC PLUTO 2026 Q5"},
+    {"source_id": "nyc-pluto", "freshness_seconds": 21601},
+])
+def test_terra_rejects_unbound_scope_at_the_route(changes):
+    payload = _terra_body("2026-10-27T11:59:00Z")
+    response = _client().post("/terra/v1/coverage/evaluate", json={**payload, **changes})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["coverage_state"] == "UNAVAILABLE"
+    assert result["truth_label"] == "UNAVAILABLE"
+    assert result["unavailable_reason"]
+
+
+@pytest.mark.parametrize("source,scope", [
+    ("nyc-pluto", "NYC PLUTO"),
+    ("nyc-hpd-violations", "NYC HPD VIOLATIONS 2026 Q4"),
+    ("nyc-dob-violations", "NYC DOB VIOLATIONS"),
+])
+def test_terra_known_scopes_honor_the_connector_window(source, scope):
+    payload = _terra_body("2026-10-27T11:59:00Z")
+    payload.update(source_id=source, expected_scope=scope, freshness_seconds=900)
+    assert fc.evaluate_coverage(**payload, now=NOW, evidence_verifier=lambda *_: True)["coverage_state"] == "BOUND"
+    payload.update(observed_at="2026-10-27T11:40:00Z")
+    assert fc.evaluate_coverage(**payload, now=NOW, evidence_verifier=lambda *_: True)["coverage_state"] == "UNAVAILABLE"
+
+
+def test_finance_route_requires_an_independent_receipt_decision():
+    response = _client().post("/finance/v1/adapter/authorize",
+                              json=_finance_body("2026-10-27T11:59:00Z"))
+    assert response.status_code == 200
+    assert response.json()["decision"] == "REVIEW_REQUIRED"
+    assert response.json()["writes_enabled"] is False
+
+
+def test_terra_route_does_not_measure_unverified_caller_counts():
+    response = _client().post("/terra/v1/coverage/evaluate",
+                              json=_terra_body("2026-10-27T11:59:00Z"))
+    assert response.status_code == 200
+    assert response.json()["truth_label"] == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("value", [False, 1, "true", None, RuntimeError("private diagnostic")])
+@pytest.mark.parametrize("kind", ["terra", "finance"])
+def test_no_positive_claim_on_verifier_failure(kind, value):
+    def verify(*_):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    path, make_body = ROUTES[kind]
+    client = _client()
+    client.app.dependency_overrides[fc.contract_evidence_verifier] = lambda: verify
+    response = client.post(path, json=make_body("2026-10-27T11:59:00Z"))
+    assert response.status_code == 200
+    assert "private diagnostic" not in response.text
+    if kind == "finance":
+        assert response.json()["decision"] == "REVIEW_REQUIRED"
+    else:
+        assert response.json()["truth_label"] == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("kind", ["terra", "finance"])
+def test_verified_route_exact_context_and_rejection_on_change(kind):
+    path, make_body = ROUTES[kind]
+    data = make_body("2026-10-27T11:59:00Z")
+    expected = dict(data, observed_at="2026-10-27T11:59:00+00:00")
+    if kind == "finance":
+        expected.update(write_requested=False)
+        changes = {"actor_id": "other", "tenant_id": "other", "approval_id": "other",
+                   "query": "other", "source_revision": "other", "scopes": ["read:other"],
+                   "field_scopes": ["other"], "freshness_seconds": 4200}
+    else:
+        expected.update(state="OBSERVED", conflict_count=0)
+        changes = {"expected_scope": "other", "record_count": 11, "freshness_seconds": 4200}
+    changes["observed_at"] = "2026-10-27T11:59:01Z"
+
+    def verify(operation, material, instant):
+        expected_op = "finance.read" if kind == "finance" else "terra.coverage"
+        return operation == expected_op and instant == NOW and material == expected
+
+    client = _client()
+    client.app.dependency_overrides[fc.contract_evidence_verifier] = lambda: verify
+    key, positive = ("decision", "ALLOW_READ") if kind == "finance" else ("truth_label", "MEASURED")
+    assert client.post(path, json=data).json()[key] == positive
+    for name, change in changes.items():
+        result = client.post(path, json={**data, name: change})
+        assert result.status_code == 200
+        assert result.json()[key] != positive, name
+
+
+def test_verifier_cannot_relax_terra_source_constraints():
+    data = _terra_body("2026-10-27T11:59:00Z")
+    for change in ({"source_id": "unknown"}, {"jurisdiction": "Atlantis"},
+                   {"source_id": "federal-register"}, {"freshness_seconds": 21601}):
+        result = fc.evaluate_coverage(**{**data, **change}, now=NOW, evidence_verifier=lambda *_: True)
+        assert result["coverage_state"] == "UNAVAILABLE"

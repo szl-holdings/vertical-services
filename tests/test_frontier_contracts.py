@@ -85,6 +85,7 @@ def test_identity_replay_can_clear_only_complete_observed_chain():
 
 def test_terra_coverage_is_scoped_and_stale_data_is_unavailable():
     fresh = evaluate_coverage(
+        evidence_verifier=lambda *_: True,
         source_id="nyc-pluto",
         jurisdiction="NYC",
         observed_at="2026-10-27T11:59:00Z",
@@ -96,6 +97,7 @@ def test_terra_coverage_is_scoped_and_stale_data_is_unavailable():
     assert fresh["coverage_state"] == "BOUND"
     assert fresh["coverage_claim"] == "SCOPED_EVIDENCE_ONLY"
     stale = evaluate_coverage(
+        evidence_verifier=lambda *_: True,
         source_id="nyc-pluto",
         jurisdiction="NYC",
         observed_at="2026-10-25T12:00:00Z",
