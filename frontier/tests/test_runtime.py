@@ -38,7 +38,8 @@ def test_gateway_route_only_is_explicit_and_non_authorizing() -> None:
         ),
     )
     assert result["state"] == "ROUTE_ONLY"
-    assert result["model"] == "SZLHOLDINGS/szl-nemo"
+    # szl-nemo is declared but not invokable (no inference checkpoint), so the default route is the first invokable model.
+    assert result["model"] == "SZLHOLDINGS/szl-receiptagent-qwen35-0.8b-v2"
     assert result["content"] is None
     assert result["authorization"] == "NONE"
     assert result["execution_performed"] is False
@@ -321,3 +322,32 @@ def test_runtime_http_capabilities_and_v2_decision(monkeypatch: pytest.MonkeyPat
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_non_invokable_route_never_reaches_inference(monkeypatch) -> None:
+    nemo = [m for m in app.VERTICALS["a11oy"]["models"] if m["id"] == "SZLHOLDINGS/szl-nemo"]
+    assert nemo and nemo[0]["invokable"] is False
+    assert [m["id"] for m in app.VERTICALS["anatomy"]["models"]] == ["SZLHOLDINGS/szl-nemo"]
+    opened = []
+    monkeypatch.setattr(model_gateway, "build_opener", lambda *a, **k: opened.append(a) or (_ for _ in ()).throw(AssertionError("inference transport was opened")))
+    result = model_gateway.propose(
+        vertical=app.VERTICALS["anatomy"],
+        objective="inspect the evidence",
+        requested_action="prepare an operator recommendation",
+        evidence=[{"source": "test", "claim": "bounded fact"}],
+        config=model_gateway.InferenceConfig(
+            mode="openai_compatible",
+            base_url="http://localhost:9",
+            chat_path="/v1/chat/completions",
+            allowed_hosts=frozenset({"localhost"}),
+            token=None,
+            timeout_seconds=1.0,
+            max_tokens=64,
+            temperature=0.0,
+        ),
+    )
+    assert result["state"] == "ROUTE_ONLY"
+    assert result["model"] == "SZLHOLDINGS/szl-nemo"
+    assert result["execution_performed"] is False
+    assert "not invokable" in result["reason"]
+    assert opened == []
